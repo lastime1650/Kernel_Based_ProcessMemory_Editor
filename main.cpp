@@ -98,6 +98,9 @@ NTSTATUS DriverEntry(
         // P2-16: remember our objects so 0x910 SELF_UNLOAD can remove them.
         // Mapped = DriverEntry received no DriverObject (KDU -map path).
         helper::unload::Initialize(target_driver, g_ControlDeviceObject, DriverObject == nullptr);
+        // P2-17: remove driver objects left behind by earlier mapped
+        // instances (failed unload tests / older builds) without a reboot.
+        helper::unload::SweepOrphans(target_driver);
     }
     // ObRegisterCallbacks feature is disconnected (2026-12-29): ob_callbacks.hpp
     // is kept in the tree but not included, initialized or dispatched by this driver.

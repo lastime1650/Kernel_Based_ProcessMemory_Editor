@@ -5,6 +5,31 @@
 #include <ntifs.h>
 #include <stddef.h>
 
+// Not declared by the current WDK km headers (ntoskrnl export).
+extern "C"
+{
+    NTSYSAPI NTSTATUS NTAPI ZwQueryDirectoryObject(
+        _In_ HANDLE DirectoryHandle,
+        _Out_writes_bytes_opt_(Length) PVOID Buffer,
+        _In_ ULONG Length,
+        _In_ BOOLEAN ReturnSingleEntry,
+        _In_ BOOLEAN RestartScan,
+        _Inout_ PULONG Context,
+        _Out_opt_ PULONG ReturnLength);
+
+    NTSYSAPI NTSTATUS NTAPI ObReferenceObjectByName(
+        _In_ PUNICODE_STRING ObjectName,
+        _In_ ULONG Attributes,
+        _In_opt_ PVOID PassedAccessState,
+        _In_opt_ ACCESS_MASK DesiredAccess,
+        _In_ PVOID ObjectType,
+        _In_ KPROCESSOR_MODE AccessMode,
+        _In_opt_ PVOID ParseContext,
+        _Out_ PVOID* Object);
+
+    extern PVOID* IoDriverObjectType;
+}
+
 //
 // ============================================================
 // P2-16 Self-unload for the manually mapped driver
@@ -206,6 +231,113 @@ namespace helper
                 return;
             }
             ZwClose(thread_handle);
+        }
+
+        // ------------------------------------------------------------
+        // P2-17: remove driver objects left behind by earlier mapped
+        // instances (failed unload tests / older builds) at load time.
+        //
+        // Every mapped instance creates \Driver\Drv<8 hex> through
+        // IoCreateDriver: DriverStart is NULL, unlike real loader
+        // drivers. Objects matching that pattern that are not this
+        // instance are leftovers:
+        //   * DeviceObject == NULL : an earlier instance whose unload
+        //     worker returned before IoDeleteDriver.
+        //   * DeviceObject != NULL : an older instance that is still
+        //     loaded. Its DriverUnload removes the symbolic link and
+        //     the device; the driver object is deleted afterwards.
+        // The mapped image pool is released when the image base is
+        // page aligned (KDU allocates SizeOfImage + PAGE_SIZE, aligned
+        // up; large pool allocations are page aligned).
+        // ------------------------------------------------------------
+        inline BOOLEAN IsOwnDriverName(_In_ const UNICODE_STRING& name)
+        {
+            if (name.Length != 11 * sizeof(WCHAR) || name.Buffer == nullptr) return FALSE;
+            const WCHAR* n = name.Buffer;
+            if (n[0] != L'D' || n[1] != L'r' || n[2] != L'v') return FALSE;
+            for (int i = 3; i < 11; ++i)
+            {
+                const WCHAR c = n[i];
+                if (!((c >= L'0' && c <= L'9') || (c >= L'A' && c <= L'F') || (c >= L'a' && c <= L'f')))
+                    return FALSE;
+            }
+            return TRUE;
+        }
+
+        inline ULONG SweepOrphans(_In_ PDRIVER_OBJECT self)
+        {
+            if (self == nullptr || KeGetCurrentIrql() != PASSIVE_LEVEL) return 0;
+
+            // Collect the names first: deleting objects while a directory
+            // query context is in use can skip entries.
+            WCHAR candidates[16][12];
+            ULONG count = 0;
+
+            UNICODE_STRING dir_name;
+            RtlInitUnicodeString(&dir_name, L"\\Driver");
+            OBJECT_ATTRIBUTES oa;
+            InitializeObjectAttributes(&oa, &dir_name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, nullptr, nullptr);
+            HANDLE dir = nullptr;
+            NTSTATUS st = ZwOpenDirectoryObject(&dir, DIRECTORY_QUERY, &oa);
+            if (NT_SUCCESS(st))
+            {
+                struct ODI { UNICODE_STRING Name; UNICODE_STRING TypeName; };
+                UCHAR buffer[sizeof(ODI) + 128];
+                ULONG context = 0;
+                for (ULONG guard = 0; guard < 2048 && count < 16; ++guard)
+                {
+                    ULONG return_length = 0;
+                    st = ZwQueryDirectoryObject(dir, buffer, sizeof(buffer), TRUE, FALSE, &context, &return_length);
+                    if (st == STATUS_NO_MORE_ENTRIES || !NT_SUCCESS(st)) break;
+                    const auto* info = reinterpret_cast<const ODI*>(buffer);
+                    if (!IsOwnDriverName(info->Name)) continue;
+                    if (info->TypeName.Length != 6 * sizeof(WCHAR) || info->TypeName.Buffer == nullptr) continue;
+                    const WCHAR* t = info->TypeName.Buffer;
+                    if ((t[0] | 0x20) != L'd' || (t[1] | 0x20) != L'r' || (t[2] | 0x20) != L'i' ||
+                        (t[3] | 0x20) != L'v' || (t[4] | 0x20) != L'e' || (t[5] | 0x20) != L'r') continue;
+                    RtlCopyMemory(candidates[count], info->Name.Buffer, 11 * sizeof(WCHAR));
+                    candidates[count][11] = L'\0';
+                    ++count;
+                }
+                ZwClose(dir);
+            }
+
+            ULONG removed = 0;
+            for (ULONG i = 0; i < count; ++i)
+            {
+                WCHAR full[32];
+                RtlCopyMemory(full, L"\\Driver\\", 8 * sizeof(WCHAR));
+                RtlCopyMemory(full + 8, candidates[i], 12 * sizeof(WCHAR));
+                UNICODE_STRING obj_name;
+                RtlInitUnicodeString(&obj_name, full);
+                PDRIVER_OBJECT obj = nullptr;
+                st = ObReferenceObjectByName(&obj_name, OBJ_CASE_INSENSITIVE, nullptr, 0, *IoDriverObjectType,
+                    KernelMode, nullptr, reinterpret_cast<PVOID*>(&obj));
+                if (!NT_SUCCESS(st) || obj == nullptr) continue;
+                if (obj == self || obj->DriverStart != nullptr)
+                {
+                    ObDereferenceObject(obj);
+                    continue;
+                }
+                if (obj->DeviceObject != nullptr && obj->DriverUnload != nullptr)
+                    obj->DriverUnload(obj); // older live instance: remove link + device
+                if (obj->DeviceObject != nullptr)
+                {
+                    ObDereferenceObject(obj);
+                    continue;
+                }
+                PVOID hint = reinterpret_cast<PVOID>(obj->DriverUnload);
+                IoDeleteDriver(obj);
+                ++removed;
+                if (hint)
+                {
+                    SIZE_T image_size = 0;
+                    PVOID image_base = FindOwnImageBase(hint, &image_size);
+                    if (image_base) ExFreePool(image_base);
+                }
+                ObDereferenceObject(obj);
+            }
+            return removed;
         }
 
         inline VOID UnloadWorker(PVOID context)

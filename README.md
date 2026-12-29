@@ -228,7 +228,7 @@ python native/manual_map/run_selftest.py
 | 0x90A · 0x90B | 하이퍼바이저 프로브 · PTE 리맵 |
 | 0x90C · 0x90D | 드라이버 로드 흔적(MmUnloadedDrivers) 조회 · 정리 |
 | 0x90E · 0x90F | 커널 입력 에뮬레이션 (MouClass 콜백 주입 · 진단) |
-| 0x910 | 수동 매핑 드라이버 자체 언로드 (재부팅 없이 재로드) |
+| 0x910 | 수동 매핑 드라이버 자체 언로드 (재부팅 없이 재로드) · 로드 시 이전 인스턴스의 고아 드라이버 오브젝트 정리 |
 
 ### 안정성 · 보안 수정
 
@@ -249,6 +249,7 @@ python native/manual_map/run_selftest.py
 - `0x827`/`0x828`/`0x829` → Win32 err 1 (`STATUS_INVALID_DEVICE_REQUEST`) 확인
 - BSOD `0x0A`(14:25:49) 원인 경로 확인·수정 후 재발 없음
 - `0x910 SELF_UNLOAD`: 0x910 요청 → 디바이스·드라이버 오브젝트 삭제, 이미지 풀 해제 확인 → 같은 시드로 KDU `-map` 재로드(재부팅 없이) → `ro` 스테이지 통과
+- 고아 드라이버 오브젝트 정리(P2-17): `DriverEntry`에서 `\Driver\Drv<8hex>`·`IoCreateDriver` 생성(`DriverStart == NULL`) 오브젝트를 스윕 — 실패 테스트로 남은 고아 3개(`DrvCCCC0888`·`DrvCCC48880`·`DrvC4448000`)와 구 라이브 인스턴스(`DrvCCCC0008`·`DvCCCC0008`, DriverUnload 호출)를 재부팅 없이 제거, `\Driver`·`\Device`에 현재 인스턴스만 남음 확인. 0x910 언로드→재로드 사이클 2회(attempt45/46) 후 전 스테이지 `EXITCODE=0`
 - `driver_bridge.py`: 시드 파생·IOCTL 코드 변환·AUTH_REQUEST(32B) 레이아웃을 Python 3.12(WSL)에서 검증. 이 PC에는 Windows Python이 없어 패널 실연결은 live_probe의 동일 AUTH/코드 경로로 대체 검증
 <a id="documentation"></a>
 
