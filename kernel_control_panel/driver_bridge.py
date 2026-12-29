@@ -1,14 +1,23 @@
 """
 SampleKernel1 Windows Kernel Driver Communication Bridge (Python3)
-Connects to \\\\.\\MyDriver via Windows DeviceIoControl and provides complete coverage
-for IOCTLs 0x800 to 0x829 and kernel manual mapping at function 0x878.
+Connects to the driver control device via Windows DeviceIoControl and provides
+complete coverage for the driver IOCTLs and kernel manual mapping at 0x878.
+
+P0-1/P0-2: the driver binds a session to the first caller (IOCTL 0x901) and
+derives its device name and IOCTL function numbers from
+HKLM\\SOFTWARE\\VeniceDriver\\Seed. The bridge reads the same seed, opens the
+derived \\\\.\\Dv<8hex> device, authenticates as the session owner and translates
+every standard IOCTL code to the randomized one. When no seed exists (legacy
+driver) it falls back to \\\\.\\MyDriver and untranslated codes.
 """
 
 import ctypes
 from ctypes import wintypes
 import struct
 import datetime
+import os
 import threading
+import winreg
 from typing import Optional, Dict, Any, List, Tuple
 from manual_map_protocol import (FUNCTION as MANUAL_MAP_FUNCTION, MANUAL_MAP_REQUEST,
                                  VERSION as MANUAL_MAP_VERSION, request as manual_map_request,
@@ -88,6 +97,7 @@ IOCTL_HELPER_RELEASE_FUNCTION_CALL = CTL_CODE(FILE_DEVICE_UNKNOWN, 0x824, METHOD
 IOCTL_HELPER_QUERY_PROCESS_OBJECT = CTL_CODE(FILE_DEVICE_UNKNOWN, 0x825, METHOD_BUFFERED, RW_ACCESS)
 IOCTL_HELPER_READ_PROCESS_OBJECT = CTL_CODE(FILE_DEVICE_UNKNOWN, 0x826, METHOD_BUFFERED, RW_ACCESS)
 IOCTL_HELPER_REGISTER_USER_APC = CTL_CODE(FILE_DEVICE_UNKNOWN, 0x900, METHOD_BUFFERED, RW_ACCESS)
+IOCTL_HELPER_AUTH = CTL_CODE(FILE_DEVICE_UNKNOWN, 0x901, METHOD_BUFFERED, RW_ACCESS)
 IOCTL_HELPER_QUERY_OB_CALLBACKS_STATUS = CTL_CODE(FILE_DEVICE_UNKNOWN, OB.FUNCTION, METHOD_BUFFERED, RW_ACCESS)
 IOCTL_HELPER_REGISTER_OB_CALLBACKS = CTL_CODE(FILE_DEVICE_UNKNOWN, OB.REGISTER_FUNCTION, METHOD_BUFFERED, RW_ACCESS)
 IOCTL_HELPER_UNREGISTER_OB_CALLBACKS = CTL_CODE(FILE_DEVICE_UNKNOWN, OB.UNREGISTER_FUNCTION, METHOD_BUFFERED, RW_ACCESS)
@@ -133,6 +143,21 @@ assert REGISTER_USER_APC_REQUEST.NormalContext.offset == 16
 assert REGISTER_USER_APC_REQUEST.NormalSystemParameter1.offset == 24
 assert REGISTER_USER_APC_REQUEST.NormalSystemParameter2.offset == 32
 assert REGISTER_USER_APC_REQUEST.ResultStatus.offset == 40
+
+
+class AUTH_REQUEST(ctypes.Structure):
+    """P0-1 caller authentication request (IOCTL 0x901, 32 bytes)."""
+    _pack_ = 8
+    _fields_ = [('ProcessId', ctypes.c_uint32), ('Flags', ctypes.c_uint32),
+                ('ProcessStartKey', ctypes.c_uint64), ('SessionToken', ctypes.c_uint64),
+                ('ResultStatus', ctypes.c_int32)]
+
+
+assert ctypes.sizeof(AUTH_REQUEST) == 32
+assert AUTH_REQUEST.ProcessStartKey.offset == 8
+assert AUTH_REQUEST.SessionToken.offset == 16
+assert AUTH_REQUEST.ResultStatus.offset == 24
+AUTH_FLAG_RELEASE = 0x00000001
 
 class CREATE_FUNCTION_CALL_REQUEST(ctypes.Structure):
     _pack_ = 8
@@ -611,15 +636,58 @@ class THREAD_HIDE_REQUEST(ctypes.Structure):
 
 
 # -------------------------------------------------------------
+# P0-2: seed-derived device name / IOCTL function numbers
+# (same derivation as naming.hpp in the driver)
+# -------------------------------------------------------------
+
+SEED_REGISTRY_KEY = r"SOFTWARE\VeniceDriver"
+
+
+def read_driver_seed() -> Optional[int]:
+    """Read HKLM\\SOFTWARE\\VeniceDriver\\Seed (REG_QWORD); None when absent."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, SEED_REGISTRY_KEY) as key:
+            value, value_type = winreg.QueryValueEx(key, "Seed")
+    except OSError:
+        return None
+    if value_type != winreg.REG_QWORD or isinstance(value, bool) or not isinstance(value, int):
+        return None
+    value &= 0xFFFFFFFFFFFFFFFF
+    return value or None
+
+
+def derive_driver_names(seed: int) -> Tuple[int, int, str]:
+    """Return (device_type, function_base, device_path) derived from a seed."""
+    device_type = 0x8000 | (seed & 0x7FFF)
+    function_base = 0x800 + ((seed >> 16) % 0x601)
+    hashed = ((seed & 0xFFFFFFFF) ^ ((seed >> 32) & 0xFFFFFFFF)) & 0xFFFFFFFF
+    hashed ^= hashed >> 16
+    suffix = f"{hashed & 0xFFFFFFFF:08X}"
+    return device_type, function_base, "\\\\.\\Dv" + suffix
+
+
+# -------------------------------------------------------------
 # Kernel Driver Bridge Class
 # -------------------------------------------------------------
 
 class KernelDriverBridge:
     DEVICE_PATH = r"\\.\MyDriver"
 
-    def __init__(self, device_path: str = DEVICE_PATH):
-        self.device_path = device_path
+    def __init__(self, device_path: Optional[str] = None):
+        self._seed = read_driver_seed()
+        self._device_type = None
+        self._function_base = None
+        derived_path = self.DEVICE_PATH
+        if self._seed is not None:
+            self._device_type, self._function_base, derived_path = derive_driver_names(self._seed)
+        self.device_path = device_path if device_path else derived_path
+        # Only translate IOCTL codes when the seed-derived device is used.
+        self._translate = self._seed is not None and self.device_path == derived_path
         self.handle = None
+        self.authenticated = False
+        self.auth_token = 0
+        self.last_auth_status = 0
+        self.last_open_error = 0
         self._lock = threading.RLock()
         self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         # ctypes defaults to 32-bit int without prototypes, truncating x64
@@ -635,6 +703,55 @@ class KernelDriverBridge:
         self._kernel32.DeviceIoControl.restype = wintypes.BOOL
         self._kernel32.VirtualFree.argtypes = [ctypes.c_void_p, ctypes.c_size_t, wintypes.DWORD]
         self._kernel32.VirtualFree.restype = wintypes.BOOL
+
+    def _encode_ioctl(self, ioctl_code: int) -> int:
+        """Translate a standard IOCTL_HELPER_* code to the driver's randomized one."""
+        if not getattr(self, "_translate", False):
+            return ioctl_code
+        function = (ioctl_code >> 2) & 0xFFF
+        if function < 0x800:
+            return ioctl_code
+        new_function = self._function_base + (function - 0x800)
+        if new_function > 0xFFF:
+            return ioctl_code
+        return CTL_CODE(self._device_type, new_function, METHOD_BUFFERED, RW_ACCESS)
+
+    def _device_ioctl(self, ioctl_code: int, request_struct: ctypes.Structure) -> Tuple[bool, int, int]:
+        struct_size = ctypes.sizeof(request_struct)
+        bytes_returned = wintypes.DWORD(0)
+        ok = self._kernel32.DeviceIoControl(
+            self.handle,
+            ioctl_code,
+            ctypes.byref(request_struct),
+            struct_size,
+            ctypes.byref(request_struct),
+            struct_size,
+            ctypes.byref(bytes_returned),
+            None
+        )
+        last_error = 0 if ok else ctypes.get_last_error()
+        return bool(ok), last_error, bytes_returned.value
+
+    def _authenticate(self, release: bool = False) -> bool:
+        """P0-1: bind (or release) the driver session for this process."""
+        req = AUTH_REQUEST()
+        req.ProcessId = os.getpid()
+        req.Flags = AUTH_FLAG_RELEASE if release else 0
+        req.ProcessStartKey = 0  # 0 = unknown; the kernel uses its own identity.
+        req.SessionToken = 0
+        req.ResultStatus = -1073741823  # STATUS_UNSUCCESSFUL until a reply arrives.
+        ok, error, returned = self._device_ioctl(self._encode_ioctl(IOCTL_HELPER_AUTH), req)
+        if ok and returned == ctypes.sizeof(req) and req.ResultStatus == 0:
+            if release:
+                self.authenticated = False
+                self.auth_token = 0
+            else:
+                self.authenticated = True
+                self.auth_token = int(req.SessionToken)
+            self.last_auth_status = 0
+            return True
+        self.last_auth_status = error if not ok else int(req.ResultStatus)
+        return False
 
     def open(self) -> bool:
         with self._lock:
@@ -652,15 +769,29 @@ class KernelDriverBridge:
             )
 
             if not self.handle or self.handle == ctypes.c_void_p(INVALID_HANDLE_VALUE).value:
+                self.last_open_error = ctypes.get_last_error()
                 self.handle = None
                 return False
+            self.last_open_error = 0
+            if getattr(self, "_translate", False):
+                if not self._authenticate():
+                    # Another process owns the driver session (or the driver
+                    # rejected the caller). Do not leave a half-open handle.
+                    self.last_open_error = 5  # ERROR_ACCESS_DENIED
+                    self._kernel32.CloseHandle(self.handle)
+                    self.handle = None
+                    return False
             return True
 
     def close(self):
         with self._lock:
             if self.handle and self.handle != INVALID_HANDLE_VALUE:
+                if getattr(self, "authenticated", False) and getattr(self, "_translate", False):
+                    self._authenticate(release=True)
                 self._kernel32.CloseHandle(self.handle)
                 self.handle = None
+            self.authenticated = False
+            self.auth_token = 0
 
     def is_connected(self) -> bool:
         with self._lock:
@@ -677,24 +808,9 @@ class KernelDriverBridge:
         """Send METHOD_BUFFERED I/O; return (success, error, bytes_returned)."""
         with self._lock:
             if not self.open():
-                return False, 2, 0 # ERROR_FILE_NOT_FOUND
+                return False, getattr(self, "last_open_error", 0) or 2, 0 # ERROR_FILE_NOT_FOUND
 
-            struct_size = ctypes.sizeof(request_struct)
-            bytes_returned = wintypes.DWORD(0)
-
-            ok = self._kernel32.DeviceIoControl(
-                self.handle,
-                ioctl_code,
-                ctypes.byref(request_struct),
-                struct_size,
-                ctypes.byref(request_struct),
-                struct_size,
-                ctypes.byref(bytes_returned),
-                None
-            )
-
-            last_error = 0 if ok else ctypes.get_last_error()
-            return bool(ok), last_error, bytes_returned.value
+            return self._device_ioctl(self._encode_ioctl(ioctl_code), request_struct)
 
     # High-level IOCTL wrappers (packet layouts and result fields unchanged).
 

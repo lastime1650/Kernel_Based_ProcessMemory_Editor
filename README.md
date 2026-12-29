@@ -146,7 +146,7 @@ flowchart TB
     UI["브라우저 작업 공간<br/>읽기 · 스캔 · 분석 · 편집"] --> API["FastAPI<br/>server.py / studio_api.py"]
     API --> Jobs["작업 관리 · 요청 스케줄러"]
     Jobs --> Bridge["Python / ctypes 브리지"]
-    Bridge <-->|"공유 ABI · 56 IOCTL 계약"| Driver["SampleKernel1 드라이버"]
+    Bridge <-->|"공유 ABI · 57 IOCTL 계약"| Driver["SampleKernel1 드라이버"]
     Driver <-->|"메모리 · 이미지 · 스레드"| Target["대상 프로세스"]
     API --> Analysis["PE / PDB / Capstone / NumPy"]
     API --> Store["작업 파일 · JSON · SQLite"]
@@ -208,7 +208,7 @@ python native/manual_map/run_selftest.py
 
 ## 🛡️ 2026-12-29 드라이버 강화·안정성 업데이트
 
-드라이버 2.6.0.2의 공격면을 줄이고 안정성을 높이기 위한 변경이 적용되었습니다. 활성 IOCTL은 **56개**(0x800–0x826, 0x878, 0x900–0x90F)이며, `0x827`·`0x828`·`0x829`(ObRegisterCallbacks)는 연결이 해제되어 `STATUS_INVALID_DEVICE_REQUEST`를 반환합니다.
+드라이버 2.6.0.2의 공격면을 줄이고 안정성을 높이기 위한 변경이 적용되었습니다. 활성 IOCTL은 **57개**(0x800–0x826, 0x878, 0x900–0x910)이며, `0x827`·`0x828`·`0x829`(ObRegisterCallbacks)는 연결이 해제되어 `STATUS_INVALID_DEVICE_REQUEST`를 반환합니다.
 
 ### 호출자 인증 · 랜덤화 · 로그
 
@@ -228,6 +228,7 @@ python native/manual_map/run_selftest.py
 | 0x90A · 0x90B | 하이퍼바이저 프로브 · PTE 리맵 |
 | 0x90C · 0x90D | 드라이버 로드 흔적(MmUnloadedDrivers) 조회 · 정리 |
 | 0x90E · 0x90F | 커널 입력 에뮬레이션 (MouClass 콜백 주입 · 진단) |
+| 0x910 | 수동 매핑 드라이버 자체 언로드 (재부팅 없이 재로드) |
 
 ### 안정성 · 보안 수정
 
@@ -240,13 +241,15 @@ python native/manual_map/run_selftest.py
 - **ObRegisterCallbacks 연결 해제** — 0x827/0x828/0x829는 이제 `STATUS_INVALID_DEVICE_REQUEST`를 반환합니다. 구현(`ob_callbacks.hpp`, `ob_callbacks_protocol.h`)은 저장소에 유지하지만 DriverEntry와 IOCTL 디스패치에서 연결하지 않습니다.
 
 > [!NOTE]
-> 패널의 Python 브리지(`kernel_control_panel/driver_bridge.py`)는 아직 `\\.\MyDriver` 고정 경로와 0x901 인증을 사용하지 않습니다. 랜덤화·인증이 켜진 드라이버와 패널을 함께 쓰려면 브리지에 시드 기반 장치 이름 파생과 AUTH 단계를 추가해야 합니다.
+> 패널의 Python 브리지(`kernel_control_panel/driver_bridge.py`)는 `HKLM\SOFTWARE\VeniceDriver\Seed`에서 장치 이름(`\\.\Dv<8hex>`)과 IOCTL 코드를 파생하고, 장치를 열 때 0x901 AUTH로 세션을 바인딩하며 닫을 때 RELEASE합니다. 시드가 없는 구 드라이버에서는 `\\.\MyDriver`와 원래 코드로 폴백합니다.
 
 ### 로컬 검증 (2026-12-29)
 
 - `live_probe.ps1` 전 스테이지 `EXITCODE=0`: ro, rw, str, adv, adv2, mm2, mm3, mm4, apc, apc2, chan, hv, pte, trace, mouse, phys, auth, log, fix, ob
 - `0x827`/`0x828`/`0x829` → Win32 err 1 (`STATUS_INVALID_DEVICE_REQUEST`) 확인
 - BSOD `0x0A`(14:25:49) 원인 경로 확인·수정 후 재발 없음
+- `0x910 SELF_UNLOAD`: 0x910 요청 → 디바이스·드라이버 오브젝트 삭제, 이미지 풀 해제 확인 → 같은 시드로 KDU `-map` 재로드(재부팅 없이) → `ro` 스테이지 통과
+- `driver_bridge.py`: 시드 파생·IOCTL 코드 변환·AUTH_REQUEST(32B) 레이아웃을 Python 3.12(WSL)에서 검증. 이 PC에는 Windows Python이 없어 패널 실연결은 live_probe의 동일 AUTH/코드 경로로 대체 검증
 <a id="documentation"></a>
 
 ## 📚 길을 잃지 않는 소스 지도

@@ -2,14 +2,15 @@
 
 ## 2026-12-29 — Driver 2.6.0.2 강화 업데이트 (호출자 인증 · 랜덤화 · 신규 IOCTL · 안정성)
 
-- 호출자 인증(0x901), 이름·IOCTL 랜덤화(레지스트리 Seed), 로그 게이트(0x902), APC 풀 회계(0x903)·드레인(0x907), 물리 메모리 R/W·CR3 워크(0x904–0x906), 공유 메모리 채널(0x908/0x909), HV 프로브·PTE 리맵(0x90A/0x90B), 로드 흔적 조회·정리(0x90C/0x90D), 커널 입력 에뮬레이션(0x90E/0x90F)을 추가했습니다.
+- 호출자 인증(0x901), 이름·IOCTL 랜덤화(레지스트리 Seed), 로그 게이트(0x902), APC 풀 회계(0x903)·드레인(0x907), 물리 메모리 R/W·CR3 워크(0x904–0x906), 공유 메모리 채널(0x908/0x909), HV 프로브·PTE 리맵(0x90A/0x90B), 로드 흔적 조회·정리(0x90C/0x90D), 커널 입력 에뮬레이션(0x90E/0x90F), 수동 매핑 드라이버 자체 언로드(0x910)을 추가했습니다.
 - ObRegisterCallbacks 연결을 해제했습니다(0x827/0x828/0x829 → STATUS_INVALID_DEVICE_REQUEST). 구현 파일(ob_callbacks.hpp, ob_callbacks_protocol.h)은 유지합니다.
 - attach + RtlCopyMemory를 전면 MmCopyVirtualMemory로 전환하고, MmCopyMemory 목적지 버퍼를 NON_PAGED로 고정했습니다(0x0A IRQL_NOT_LESS_OR_EQUAL 수정).
 - 0x820 TERMINATE_THREAD(MmCopyMemory 패턴 스캔), 0x826 빌드 26300 EPROCESS(0x840), 0x878 API-set 버전 폴백·APC DllMain·매핑 흔적 옵션, 0x822 4인자 트램폴린을 반영했습니다.
-- 활성 IOCTL 56개(0x800–0x826, 0x878, 0x900–0x90F). 로컬 live_probe 전 스테이지 EXITCODE=0, BSOD 0x0A(14:25:49) 원인 경로 확인·수정 후 재발 없음.
-- 참고: 패널 브리지(driver_bridge.py)는 아직 고정 장치 이름·0x901 인증 미지원.
+- 활성 IOCTL 57개(0x800–0x826, 0x878, 0x900–0x910). 로컬 live_probe 전 스테이지 EXITCODE=0, BSOD 0x0A(14:25:49) 원인 경로 확인·수정 후 재발 없음.
+- 0x910 SELF_UNLOAD: 요청 후 워커가 rundown 대기 → 채널/DLL 정리 종료 → 심볼릭링크·디바이스 삭제 → 열린 핸들 0 대기 → IoDeleteDriver → 실행 가능 풀 스텁 스레드가 이미지 풀 해제. 재부팅 없이 같은 시드로 재로드·`ro` 통과 확인.
+- 패널 브리지(driver_bridge.py): 레지스트리 Seed 기반 장치 이름·IOCTL 코드 파생, 열기 시 0x901 AUTH·닫기 시 RELEASE, 시드 없으면 \\.\MyDriver 폴백.
 
-**English:** Added caller authentication (0x901), seed-based device/IOCTL randomization, log gate (0x902), APC pool accounting/drain (0x903/0x907), physical R/W + CR3 walk (0x904–0x906), shared-memory channel (0x908/0x909), HV probe + PTE remap (0x90A/0x90B), load-trace query/clear (0x90C/0x90D), kernel mouse injection (0x90E/0x90F); disconnected ObRegisterCallbacks (0x827–0x829 now STATUS_INVALID_DEVICE_REQUEST); replaced attach+RtlCopyMemory with MmCopyVirtualMemory and made all MmCopyMemory destinations NON_PAGED (fixes 0x0A IRQL_NOT_LESS_OR_EQUAL); fixed 0x820/0x826/0x878/0x822; 56 active IOCTLs.
+**English:** Added caller authentication (0x901), seed-based device/IOCTL randomization, log gate (0x902), APC pool accounting/drain (0x903/0x907), physical R/W + CR3 walk (0x904–0x906), shared-memory channel (0x908/0x909), HV probe + PTE remap (0x90A/0x90B), load-trace query/clear (0x90C/0x90D), kernel mouse injection (0x90E/0x90F); disconnected ObRegisterCallbacks (0x827–0x829 now STATUS_INVALID_DEVICE_REQUEST); replaced attach+RtlCopyMemory with MmCopyVirtualMemory and made all MmCopyMemory destinations NON_PAGED (fixes 0x0A IRQL_NOT_LESS_OR_EQUAL); fixed 0x820/0x826/0x878/0x822; added 0x910 SELF_UNLOAD (unload and reload without reboot); driver_bridge.py now derives the seeded device/IOCTL codes and performs 0x901 AUTH/RELEASE; 57 active IOCTLs.
 ## 2026-10-17 — Driver 2.6.0.2 / Kernel Studio 3.2.3
 
 - APC_NORMALIZE를 패널 탐색에 추가했습니다. 페이지 진입 시 선택 프로세스의 스레드를 조회하고, 표 행 선택·새로 고침과 네 개의 64-bit 주소 입력을 제공합니다.

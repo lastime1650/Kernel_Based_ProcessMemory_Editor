@@ -2,6 +2,9 @@
 
 #include "remote_call_protocol.h"
 
+// P2-16: defined in unload.hpp (included later by ioctl_helper.hpp).
+namespace helper { namespace unload { inline BOOLEAN AcceptCreate(); inline VOID OnClose(); } }
+
 namespace helper
 {
     namespace remote_call
@@ -375,9 +378,26 @@ namespace helper
                 else
                 {
                     if (stack->MajorFunction == IRP_MJ_CREATE)
+                    {
                         stack->FileObject->FsContext2 = nullptr;
+                        // P2-16: count open handles so SELF_UNLOAD can wait for
+                        // every handle to close before deleting the driver object.
+                        if (helper::unload::AcceptCreate())
+                            stack->FileObject->FsContext = reinterpret_cast<PVOID>(static_cast<ULONG_PTR>(1));
+                        else
+                            status = STATUS_DELETE_PENDING;
+                    }
                     else CleanupFile(stack->FileObject);
                 }
+            }
+            // IRP_MJ_CLOSE is delivered without rundown protection after
+            // SELF_UNLOAD shut the rundown down; the handle count must still
+            // drop so the unload worker can finish.
+            if (stack->MajorFunction == IRP_MJ_CLOSE && stack->FileObject &&
+                stack->FileObject->FsContext == reinterpret_cast<PVOID>(static_cast<ULONG_PTR>(1)))
+            {
+                stack->FileObject->FsContext = nullptr;
+                helper::unload::OnClose();
             }
             irp->IoStatus.Status = status;
             irp->IoStatus.Information = 0;

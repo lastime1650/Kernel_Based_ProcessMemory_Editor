@@ -65,7 +65,23 @@ class StabilityTests(unittest.TestCase):
         self.factory = patch.object(ctypes, 'WinDLL', return_value=self.api)
         self.factory.start()
         self.addCleanup(self.factory.stop)
+        # Offline tests must not depend on the host's HKLM\\SOFTWARE\\VeniceDriver seed.
+        self.seed_patch = patch.object(bridge, 'read_driver_seed', return_value=None)
+        self.seed_patch.start()
+        self.addCleanup(self.seed_patch.stop)
         self.driver = bridge.KernelDriverBridge()
+
+    def test_seed_derivation_matches_driver_naming(self):
+        device_type, function_base, path = bridge.derive_driver_names(0x92A3B4C5D6E7F801)
+        self.assertEqual((device_type, function_base, path), (0xF801, 0x945, '\\\\.\\Dv44440880'))
+        b = bridge.KernelDriverBridge.__new__(bridge.KernelDriverBridge)
+        b._translate = True
+        b._device_type = device_type
+        b._function_base = function_base
+        std = bridge.CTL_CODE(bridge.FILE_DEVICE_UNKNOWN, 0x819, bridge.METHOD_BUFFERED, bridge.RW_ACCESS)
+        self.assertEqual(b._encode_ioctl(std), 0xF801E578)
+        b._translate = False
+        self.assertEqual(b._encode_ioctl(std), std)
 
     def test_pointer_width_and_single_open_under_contention(self):
         threads = [threading.Thread(target=self.driver.open) for _ in range(16)]

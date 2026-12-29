@@ -247,6 +247,27 @@ namespace helper
             if (process) ObDereferenceObject(process);
             return STATUS_SUCCESS;
         }
+
+        // P2-16: stop the worker and wait for it before the mapped image is freed.
+        inline VOID Shutdown()
+        {
+            auto& s = State();
+            Lock();
+            InterlockedExchange(&s.Stop, 1);
+            HANDLE thread_handle = reinterpret_cast<HANDLE>(s.Thread);
+            s.Thread = nullptr;
+            s.Active = 0;
+            PEPROCESS process = s.Process;
+            s.Process = nullptr;
+            s.BaseAddress = 0;
+            Unlock();
+            if (thread_handle)
+            {
+                ZwWaitForSingleObject(thread_handle, FALSE, nullptr);
+                ZwClose(thread_handle);
+            }
+            if (process) ObDereferenceObject(process);
+        }
     }
 }
 

@@ -12,6 +12,7 @@
 #include "hv.hpp"
 #include "trace.hpp"
 #include "mouse.hpp"
+#include "unload.hpp"
 #include "helper/process_object_layouts.h"
 #include <stddef.h>
 
@@ -4218,6 +4219,17 @@ namespace helper
                 else
                 {
                     request->ResultStatus = helper::mouse::HandleDiag(request);
+                    information = sizeof(*request);
+                    status = STATUS_SUCCESS;
+                }
+            }
+            else if (ioctl_code == IOCTL_HELPER_SELF_UNLOAD)
+            {
+                auto request = GetPacket<SELF_UNLOAD_REQUEST>(irp, stack);
+                if (!request) status = STATUS_BUFFER_TOO_SMALL;
+                else
+                {
+                    request->ResultStatus = helper::unload::HandleRequest(request);
                     information = sizeof(*request);
                     status = STATUS_SUCCESS;
                 }

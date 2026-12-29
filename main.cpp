@@ -24,6 +24,7 @@ VOID DriverUnloadRoutine(
     helper::lifecycle::Shutdown();
     // ObRegisterCallbacks feature is disconnected (2026-12-29): the implementation
     // remains in ob_callbacks.hpp but is not initialized, dispatched or shut down.
+    helper::channel::Shutdown();
     helper::remote_call::Shutdown();
     helper::process::ReapDllCleanup(TRUE);
 
@@ -91,6 +92,12 @@ NTSTATUS DriverEntry(
     {
         if (DriverObject == nullptr) IoDeleteDriver(target_driver);
         g_ControlDeviceObject = nullptr;
+    }
+    else
+    {
+        // P2-16: remember our objects so 0x910 SELF_UNLOAD can remove them.
+        // Mapped = DriverEntry received no DriverObject (KDU -map path).
+        helper::unload::Initialize(target_driver, g_ControlDeviceObject, DriverObject == nullptr);
     }
     // ObRegisterCallbacks feature is disconnected (2026-12-29): ob_callbacks.hpp
     // is kept in the tree but not included, initialized or dispatched by this driver.
