@@ -258,6 +258,57 @@ python native/manual_map/run_selftest.py
 - `driver_bridge.py`: 시드 파생·IOCTL 코드 변환·AUTH_REQUEST(32B) 레이아웃을 Python 3.12(WSL)에서 검증. 이 PC에는 Windows Python이 없어 패널 실연결은 live_probe의 동일 AUTH/코드 경로로 대체 검증
 - 2026-12-29 P3: -Stage cb — 0x911 kind0=11·kind1=5·kind2=3개, 0x912 blind 11→10·restore→11. -Stage delay — probe_delay.dll(version.dll DELAYLOAD) 매핑 failcode=0, DllMain의 GetFileVersionInfoSizeW 호출 성공(called=1 result=1852 error=0). 전 스테이지 EXITCODE=0, 신규 Minidump 0
 - 2026-12-29 P3-3~P3-5: -Stage etw — 0x913 IsEnabled=1 Level=255 EnableMask=1 GuidMatched=1(7C89E1F4…D344), 0x914 disable → IsEnabled=0 Level=0 EnableMask=0, restore → 1/255/1. -Stage obcb — 0x915 types=51 cbTypes=3 entries=5(Process 2·Thread 1·Desktop 2), 0x916 disable affected=5 → disabled=5, restore → enabled=5. -Stage tls — probe_tls.dll: [thread] tlsOrder=1→dllOrder=2, retAddr=kernel32!BaseThreadInitThunk+0x17(retInK32=1), RtlLookupFunctionEntry(&DllMain) 성공(RtlAddFunctionTable 등록), RtlVirtualUnwind → ntdll!RtlUserThreadStart(unwindInNtdll=1, slotRInNtdll=1), stack_spoof_ok=True; [apc] tlsOrder=1→dllOrder=2(3회 연속). 전 스테이지 EXITCODE=0, 신규 Minidump 0
+<a id="os-support"></a>
+
+## 🖥️ 지원 OS 버전 (2026-12-29 기준)
+
+**지원 범위: Windows 11 24H2(26100) ~ 26H2(26300) x64 — 25H2(26200) 포함.** 실측 검증은 이 PC의 **26H2 26300.10253** (ntoskrnl `10.0.26100.10248`, kernel32 `10.0.26100.10068`)에서만 수행했습니다. 24H2/25H2/26H2는 같은 26100 커널 라인이라 같은 누적 업데이트 수준이면 동일 바이너리입니다. **26H1(28000)은 ARM 전용이라 x64 드라이버(KDU x64) 대상이 아닙니다.** 드라이버 바이너리 자체의 최소 요구는 **Windows 10 2004(19041) x64** 입니다(`ExAllocatePool2` import).
+
+### OS 버전·빌드 계보
+
+| Windows 버전 | 빌드 (세부) | 커널(ntoskrnl) 라인 | 플랫폼 | 이 드라이버 |
+|---|---|---|---|---|
+| Win10 2004–22H2 | 19041–19045 | 19041 | x64 | ⚠️ 핵심만 (바이너리 최소선) |
+| Win11 21H2 | 22000.194 ~ 22000.3260 | 22000 | x64/ARM | ⚠️ 핵심만 |
+| Win11 22H2 | 22621.382 ~ 22621.6060 | 22621 | x64/ARM | ⚠️ 핵심만 |
+| Win11 23H2 | 22631.2428 ~ 22631.7376 | 22631 | x64/ARM | ⚠️ 핵심만 |
+| Win11 24H2 | 26100.1742 ~ 26100.8875 | 26100 | x64/ARM | ◐ 동일 커널 라인 |
+| **Win11 25H2** | **26200.6584 ~ 26200.8875** | **26100** (RTM 커널 26100.6584) | x64/ARM | **◐ 동일 커널 라인 — 지원 범위에 포함** |
+| Win11 26H1 | 28000.1 ~ 28000.2526 | 28000 | **ARM 전용** | ❌ x64 드라이버 비대상 |
+| **Win11 26H2** | **26300.9457 / 26300.10253** | **26100** (10248) | x64/ARM | **✅ 실측 검증 (이 PC)** |
+
+### 기능별 × Windows 버전 지원 매트릭스
+
+범례: ✅ 실측 검증 · ◐ 같은 커널 라인(설계상 지원, 미실측) · ⚠️ 부분(실패 시 오류 반환, BSOD 없음) · ❌ 미지원
+
+| 기능 (IOCTL) | 21H2–23H2 (22000–22631) | 24H2/25H2 (26100/26200) | 26H2 (26300) | 26H1 (28000, ARM) | 의존 요소 |
+|---|---|---|---|---|---|
+| 핵심 R/W·스레드·HWBP·주입·토큰·핸들 (0x800–0x81F, 0x821–0x825, 0x80A–0x80E, 0x810–0x816) | ✅ | ✅ | ✅ | ❌ | 문서화 API (`PsGetProcessStartKey` 1607+, `MmCopyMemory` 1607+) |
+| 0x826 READ_PROCESS_OBJECT | ✅ (표에 22000/22621/22631) | ✅ (26100/26200=0x840) | ✅ (26300=0x840) | ❌ `STATUS_NOT_SUPPORTED` | 빌드 표 `KnownProcessObjectSize` |
+| 0x820 TERMINATE_THREAD | ⚠️ 패턴 미발견 시 실패 | ⚠️ 동일 | ✅ | ⚠️ | `PspTerminateThreadByPointer` 48B 프롤로그 (26100.10248) |
+| 0x878 ManualV4 (API-set v6 폴백·지연 임포트·TLS 콜백·APC DllMain·헤더 제거·RWX) | ✅ | ✅ | ✅ | ❌ | PE 파싱 (버전 무관) |
+| 0x878 스택 스푸핑 (BaseThreadInitThunk 반환 주소) | ⚠️ 패턴 미발견 시 자동 생략 | ⚠️ 동일 | ✅ | ⚠️ | kernel32 `E8 rel32; 8B C8` 패턴 (26100에서 확인) |
+| 0x900/0x903/0x907 APC | ✅ | ✅ | ✅ | ❌ | `KeInitializeApc` 등 |
+| 0x901 AUTH · 0x902 LOG | ✅ | ✅ | ✅ | ❌ | 문서화 API |
+| 0x904–0x906 물리 R/W · CR3 워크 | ✅ | ✅ | ✅ | ❌ | `KPROCESS.DirectoryTableBase +0x28` (x64 안정) |
+| 0x908/0x909 공유 채널 | ✅ | ✅ | ✅ | ❌ | 문서화 API |
+| 0x90A HV_PROBE | OS 무관 (하드웨어 VMX/EPT 의존) | — | — | — | CPUID/MSR |
+| 0x90B PTE_REMAP | ✅ | ✅ | ✅ | ❌ | `MmPteBase` 동적 탐색 |
+| 0x90E/0x90F 마우스 주입 | ✅ | ✅ | ✅ | ❌ | 디바이스 확장 휴리스틱 스캔 |
+| 0x910 SELF_UNLOAD | ✅ | ✅ | ✅ | ❌ | 문서화 API |
+| **0x90C/0x90D TRACE** | ❌ | ◐ (커널 리비전 26100.10248 한정) | ✅ | ❌ | RVA `0xEF57D0`/`0xFDB490` |
+| **0x911/0x912 notify 콜백** | ❌ | ◐ (동일 리비전 한정) | ✅ | ❌ | RVA `0xF06280`/`0xF06480`/`0xF06680` |
+| **0x913/0x914 ETW-TI** | ❌ | ◐ (동일 리비전 한정) | ✅ | ❌ | RVA `0xEFFD78` + PDB 구조체 오프셋 |
+| **0x915/0x916 오브젝트 콜백** | ❌ | ◐ (동일 리비전 한정) | ✅ | ❌ | RVA `0xFC8820` + `_OBJECT_TYPE` 오프셋 |
+| KDU `-map` 로드 (BYOVD CEDRIVER73, KDU v1.5.1) | ✅ (Win7+ x64) | ✅ | ✅ | ❌ | **HVCI off 필수** — 26H2 클린 설치는 HVCI 기본 on |
+
+### 25H2 관점 및 남은 제약
+
+- **25H2(26200)는 이미 지원 범위 안**: 0x826 표에 `case 26200UL: return 0x840UL`이 등재되어 있고, 커널이 26100 라인이라 RVA 고정 기능도 **같은 누적 업데이트(커널 26100.10248)면 그대로 동작**합니다.
+- **단, RVA 고정 4종(0x90C–0x90D, 0x911–0x916)은 커널 리비전 26100.10248 전용**입니다. 25H2 RTM(26200.6584, 커널 26100.6584)처럼 다른 패치 수준에서는 `.data` 심볼 RVA가 이동했을 수 있어 재추출이 필요합니다. 현재는 버전 가드가 없어, 다른 빌드에서 0x912/0x90D/0x916 쓰기 경로를 쓰면 잘못된 `.data`에 쓸 위험이 있습니다(ETW-TI는 GUID 검증으로 자체 차단).
+- **26H1(28000)**: ARM 전용 — x64 드라이버·KDU 비대상. 0x826도 28000 미등재로 `STATUS_NOT_SUPPORTED` 반환.
+- **26H2 클린 설치**: HVCI 기본 활성화 → KDU `-map` 전 HVCI off 필요(이 PC는 off 상태로 운용 중).
+- **확장 예정**: ① 커널 리비전 가드 추가(미지 빌드에서 RVA 기능을 `STATUS_NOT_SUPPORTED`로 차단) ② 25H2 RTM 커널(26100.6584)용 RVA 재추출 또는 패턴 기반 심볼 해석으로 교체.
 <a id="documentation"></a>
 
 ## 📚 길을 잃지 않는 소스 지도
