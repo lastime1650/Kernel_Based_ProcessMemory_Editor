@@ -146,7 +146,7 @@ flowchart TB
     UI["브라우저 작업 공간<br/>읽기 · 스캔 · 분석 · 편집"] --> API["FastAPI<br/>server.py / studio_api.py"]
     API --> Jobs["작업 관리 · 요청 스케줄러"]
     Jobs --> Bridge["Python / ctypes 브리지"]
-    Bridge <-->|"공유 ABI · 44 IOCTL 계약"| Driver["SampleKernel1 드라이버"]
+    Bridge <-->|"공유 ABI · 56 IOCTL 계약"| Driver["SampleKernel1 드라이버"]
     Driver <-->|"메모리 · 이미지 · 스레드"| Target["대상 프로세스"]
     API --> Analysis["PE / PDB / Capstone / NumPy"]
     API --> Store["작업 파일 · JSON · SQLite"]
@@ -204,6 +204,49 @@ python native/manual_map/run_selftest.py
 > [!NOTE]
 > 모의 시험과 빌드 통과는 모든 Windows 버전·프로세스의 실제 실행을 보장하지 않습니다. CI는 드라이버를 설치하거나 로드하지 않습니다. 실제 정책 집행과 대상 동작은 테스트 환경에서 별도로 확인해야 합니다.
 
+<a id="hardening-2026-12-29"></a>
+
+## 🛡️ 2026-12-29 드라이버 강화·안정성 업데이트
+
+드라이버 2.6.0.2의 공격면을 줄이고 안정성을 높이기 위한 변경이 적용되었습니다. 활성 IOCTL은 **56개**(0x800–0x826, 0x878, 0x900–0x90F)이며, `0x827`·`0x828`·`0x829`(ObRegisterCallbacks)는 연결이 해제되어 `STATUS_INVALID_DEVICE_REQUEST`를 반환합니다.
+
+### 호출자 인증 · 랜덤화 · 로그
+
+- **호출자 인증 (IOCTL 0x901)** — 첫 호출자의 PID + ProcessStartKey에 세션을 바인딩하고 64-bit 토큰을 발급합니다. 다른 프로세스의 요청은 `STATUS_ACCESS_DENIED`로 거부되며, `AUTH_FLAG_RELEASE`로 해제한 뒤 재바인딩할 수 있습니다.
+- **이름·IOCTL 코드 랜덤화** — `HKLM\SOFTWARE\VeniceDriver\Seed`(REG_QWORD)에서 장치 이름(`\\.\Dv<8hex>`), 장치 타입, IOCTL 함수 번호를 파생합니다. 시드가 없으면 커널에서 생성해 기록합니다.
+- **로그 게이트 (IOCTL 0x902)** — `VENICE_LOG` 출력은 기본 꺼짐이며 Emitted/Suppressed 카운터로 확인합니다.
+
+### 신규 커널 기능
+
+| IOCTL | 기능 |
+|---|---|
+| 0x903 | APC 풀 회계 (Allocated / Freed / Live) |
+| 0x904 · 0x905 | 물리 메모리 읽기 / 쓰기 |
+| 0x906 | CR3 페이지 테이블 워크로 가상 주소 → 물리 주소 읽기 |
+| 0x907 | User APC 완료 추적 · 드레인 |
+| 0x908 · 0x909 | 커널–유저 공유 메모리 명령 채널 |
+| 0x90A · 0x90B | 하이퍼바이저 프로브 · PTE 리맵 |
+| 0x90C · 0x90D | 드라이버 로드 흔적(MmUnloadedDrivers) 조회 · 정리 |
+| 0x90E · 0x90F | 커널 입력 에뮬레이션 (MouClass 콜백 주입 · 진단) |
+
+### 안정성 · 보안 수정
+
+- `attach + RtlCopyMemory` 패턴을 전면 `MmCopyVirtualMemory`로 전환했습니다(0x804/0x805/0x806/0x807/0x80E/0x815/0x816, HWBP, 리스트, ManualV4 IAT 해석 등). 수동 매핑 드라이버는 예외 디렉터리(.pdata)가 등록되지 않아 `__try/__except`가 무력하므로, 유저 메모리는 항상 ntoskrnl 내부에서 폴트를 처리하는 API로만 접근합니다.
+- `MmCopyMemory` 목적지 버퍼를 NON_PAGED로 고정했습니다. 비상주 소스 페이지를 하이퍼스페이스 매핑(IRQL 2)한 상태에서 내부 memcpy가 수행되므로 PAGED 목적지는 `0x0A IRQL_NOT_LESS_OR_EQUAL`을 유발합니다.
+- `0x820 TERMINATE_THREAD`: `ZwTerminateThread`를 수출하지 않는 빌드에서 `PspTerminateThreadByPointer` 패턴을 MmCopyMemory로 스캔해 호출합니다.
+- `0x826 READ_PROCESS_OBJECT`: Windows 11 빌드 26300 `_EPROCESS` 크기(0x840)를 추가했습니다.
+- `0x878 ManualV4`: API-set 버전 폴백(최고 버전 매칭), APC 기반 DllMain, 매핑 흔적 옵션, 새 프로세스 로더 초기화 레이스 재시도를 추가했습니다.
+- `0x822`: 4인자(RCX/RDX/R8/R9) 트램폴린을 지원합니다.
+- **ObRegisterCallbacks 연결 해제** — 0x827/0x828/0x829는 이제 `STATUS_INVALID_DEVICE_REQUEST`를 반환합니다. 구현(`ob_callbacks.hpp`, `ob_callbacks_protocol.h`)은 저장소에 유지하지만 DriverEntry와 IOCTL 디스패치에서 연결하지 않습니다.
+
+> [!NOTE]
+> 패널의 Python 브리지(`kernel_control_panel/driver_bridge.py`)는 아직 `\\.\MyDriver` 고정 경로와 0x901 인증을 사용하지 않습니다. 랜덤화·인증이 켜진 드라이버와 패널을 함께 쓰려면 브리지에 시드 기반 장치 이름 파생과 AUTH 단계를 추가해야 합니다.
+
+### 로컬 검증 (2026-12-29)
+
+- `live_probe.ps1` 전 스테이지 `EXITCODE=0`: ro, rw, str, adv, adv2, mm2, mm3, mm4, apc, apc2, chan, hv, pte, trace, mouse, phys, auth, log, fix, ob
+- `0x827`/`0x828`/`0x829` → Win32 err 1 (`STATUS_INVALID_DEVICE_REQUEST`) 확인
+- BSOD `0x0A`(14:25:49) 원인 경로 확인·수정 후 재발 없음
 <a id="documentation"></a>
 
 ## 📚 길을 잃지 않는 소스 지도

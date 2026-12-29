@@ -1,4 +1,4 @@
-// TESTED on Windows 25h2
+﻿// TESTED on Windows 25h2
 
 #pragma warning(disable: 4996)
 
@@ -7,6 +7,7 @@
 #define APC_HPP
 
 #include <ntifs.h>
+#include <stddef.h>
 
 // ──────────────────────────────────────────────────────────────
 // 커널 함수 선언
@@ -86,6 +87,117 @@ extern "C" {
 
 #define APC_POOL_TAG 'CPAK'
 
+//
+// P0-4: APC pool accounting + rundown free.
+//
+// Every KAPC allocated for the user/kernel APC pair is counted here. Both
+// the delivered path (ApcKernelRoutine) and the not-delivered path (thread
+// exit -> ApcRundownRoutine) free the block and increment Freed.
+// Live = Allocated - Freed, exposed through IOCTL 0x903.
+//
+#define IOCTL_HELPER_APC_STATS \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x903, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+
+#pragma pack(push, 8)
+typedef struct _APC_STATS_REQUEST
+{
+    ULONGLONG Allocated;
+    ULONGLONG Freed;
+    ULONGLONG Live;
+    NTSTATUS ResultStatus;
+    ULONG Reserved;
+} APC_STATS_REQUEST, *PAPC_STATS_REQUEST;
+#pragma pack(pop)
+
+static_assert(sizeof(APC_STATS_REQUEST) == 32, "apc stats ABI");
+static_assert(offsetof(APC_STATS_REQUEST, ResultStatus) == 24, "apc stats status offset");
+
+// P1-10: user-APC completion tracking (queued vs delivered/rundown).
+volatile LONG64 g_ApcUserQueued = 0;
+volatile LONG64 g_ApcUserCompleted = 0;
+
+// P1-10: wait until every queued user APC has been delivered (or rundown).
+#define IOCTL_HELPER_APC_DRAIN \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x907, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+
+#pragma pack(push, 8)
+typedef struct _APC_DRAIN_REQUEST
+{
+    ULONG ProcessId;
+    ULONG ThreadId;
+    ULONG TimeoutMilliseconds;
+    ULONG Reserved;
+    ULONG Pending;
+    ULONG Completed;
+    NTSTATUS ResultStatus;
+    ULONG Reserved2;
+} APC_DRAIN_REQUEST, *PAPC_DRAIN_REQUEST;
+#pragma pack(pop)
+
+static_assert(sizeof(APC_DRAIN_REQUEST) == 32, "apc drain ABI");
+static_assert(offsetof(APC_DRAIN_REQUEST, ResultStatus) == 24, "apc drain status offset");
+
+NTSTATUS HandleApcDrain(APC_DRAIN_REQUEST* request)
+{
+    if (!request) return STATUS_INVALID_PARAMETER;
+    request->Pending = 0;
+    request->Completed = 0;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
+    if (request->TimeoutMilliseconds > 5000) return STATUS_INVALID_PARAMETER;
+
+    LARGE_INTEGER start;
+    KeQuerySystemTime(&start);
+    for (;;)
+    {
+        const LONG64 queued = InterlockedCompareExchange64(&g_ApcUserQueued, 0, 0);
+        const LONG64 completed = InterlockedCompareExchange64(&g_ApcUserCompleted, 0, 0);
+        const LONG64 pending = queued - completed;
+        request->Pending = pending > 0 ? static_cast<ULONG>(pending) : 0;
+        request->Completed = static_cast<ULONG>(completed);
+        if (pending <= 0) return STATUS_SUCCESS;
+        LARGE_INTEGER now;
+        KeQuerySystemTime(&now);
+        if ((now.QuadPart - start.QuadPart) / 10000 >= static_cast<LONGLONG>(request->TimeoutMilliseconds))
+            return STATUS_TIMEOUT;
+        LARGE_INTEGER delay;
+        delay.QuadPart = -10000;
+        KeDelayExecutionThread(KernelMode, FALSE, &delay);
+    }
+}
+
+volatile LONG64 g_ApcAllocatedCount = 0;
+volatile LONG64 g_ApcFreedCount = 0;
+
+static PRKAPC ApcAllocateBlock()
+{
+    PRKAPC apc = (PRKAPC)ExAllocatePoolWithTag(NonPagedPool, sizeof(KAPC), APC_POOL_TAG);
+    if (apc)
+    {
+        RtlZeroMemory(apc, sizeof(KAPC));
+        InterlockedIncrement64(&g_ApcAllocatedCount);
+    }
+    return apc;
+}
+
+static VOID ApcFreeBlock(PRKAPC apc)
+{
+    if (!apc) return;
+    ExFreePoolWithTag(apc, APC_POOL_TAG);
+    InterlockedIncrement64(&g_ApcFreedCount);
+}
+
+NTSTATUS QueryApcStats(APC_STATS_REQUEST* request)
+{
+    if (!request) return STATUS_INVALID_PARAMETER;
+    LONG64 allocated = InterlockedCompareExchange64(&g_ApcAllocatedCount, 0, 0);
+    LONG64 freed = InterlockedCompareExchange64(&g_ApcFreedCount, 0, 0);
+    request->Allocated = (ULONGLONG)allocated;
+    request->Freed = (ULONGLONG)freed;
+    request->Live = (ULONGLONG)(allocated - freed);
+    request->Reserved = 0;
+    return STATUS_SUCCESS;
+}
+
 // ──────────────────────────────────────────────────────────────
 // Kernel APC Routine
 // ──────────────────────────────────────────────────────────────
@@ -101,7 +213,6 @@ extern "C" {
         PVOID* SystemArgument2
     )
     {
-        UNREFERENCED_PARAMETER(Apc);
         UNREFERENCED_PARAMETER(NormalRoutine);
         UNREFERENCED_PARAMETER(NormalContext);
         UNREFERENCED_PARAMETER(SystemArgument1);
@@ -109,8 +220,10 @@ extern "C" {
 
         KeTestAlertThread(UserMode); // 이게 무조건 있어야 No Alertable 스레드 상태여도 NormalRoutine(프로세스 가상주소 공간 함수) 호출이 가능하다. (입증됨)
 
+        if (Apc && Apc->ApcMode == UserMode)
+            InterlockedIncrement64(&g_ApcUserCompleted);
 
-        ExFreePoolWithTag(Apc, APC_POOL_TAG);
+        ApcFreeBlock(Apc);
     }
 
     // ──────────────────────────────────────────────────────────────
@@ -119,7 +232,10 @@ extern "C" {
 
     static VOID ApcRundownRoutine(PRKAPC Apc)
     {
-        UNREFERENCED_PARAMETER(Apc);
+        // P0-4: free the KAPC when the thread exits with the APC still queued.
+        if (Apc && Apc->ApcMode == UserMode)
+            InterlockedIncrement64(&g_ApcUserCompleted);
+        ApcFreeBlock(Apc);
     }
 
 }
@@ -186,27 +302,18 @@ NTSTATUS RegisterUserApc(
 
     // ── 4. APC 컨텍스트 할당 ──────────────────────────────────
 
-    PRKAPC Kapc = (PRKAPC)ExAllocatePoolWithTag(
-        NonPagedPool,
-        sizeof(KAPC),
-        APC_POOL_TAG
-    );
+    PRKAPC Kapc = ApcAllocateBlock();
     if (!Kapc) {
         status = STATUS_INSUFFICIENT_RESOURCES;
         goto Cleanup;
     }
-    RtlZeroMemory(Kapc, sizeof(KAPC));
 
-    PRKAPC Uapc = (PRKAPC)ExAllocatePoolWithTag(
-        NonPagedPool,
-        sizeof(KAPC),
-        APC_POOL_TAG
-    );
+    PRKAPC Uapc = ApcAllocateBlock();
     if (!Uapc) {
         status = STATUS_INSUFFICIENT_RESOURCES;
+        ApcFreeBlock(Kapc);
         goto Cleanup;
     }
-    RtlZeroMemory(Uapc, sizeof(KAPC));
 
     // ── 5. APC 초기화 ─────────────────────────────────────────
 
@@ -240,15 +347,17 @@ NTSTATUS RegisterUserApc(
     if (!KeInsertQueueApc(Uapc, NormalSystemParameter1, NormalSystemParameter2, IO_NO_INCREMENT)) {
         // 삽입 실패 = 스레드가 이미 종료 중이거나 APC 불가 상태
         status = STATUS_UNSUCCESSFUL;
-        ExFreePoolWithTag(Uapc, APC_POOL_TAG);
+        ApcFreeBlock(Uapc);
         Uapc = NULL;
+        ApcFreeBlock(Kapc);
         goto Cleanup;
     }
+    InterlockedIncrement64(&g_ApcUserQueued);
 
     if (!KeInsertQueueApc(Kapc, NULL, NULL, IO_NO_INCREMENT)) {
         // 삽입 실패 = 스레드가 이미 종료 중이거나 APC 불가 상태
         status = STATUS_UNSUCCESSFUL;
-        ExFreePoolWithTag(Kapc, APC_POOL_TAG);
+        ApcFreeBlock(Kapc);
         Kapc = NULL;
         goto Cleanup;
     }

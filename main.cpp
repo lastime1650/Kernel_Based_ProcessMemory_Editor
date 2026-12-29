@@ -1,7 +1,6 @@
 #include "helper.hpp"
 #include "remote_call.hpp"
 #include "MANUAL_KERNEL.hpp"
-#include "ob_callbacks.hpp"
 #include "ioctl_helper.hpp"
 
 //
@@ -23,8 +22,8 @@ VOID DriverUnloadRoutine(
     // 1. Drain active requests and deferred DLL cleanup
     //
     helper::lifecycle::Shutdown();
-    // Prevent new control requests, then cancel/join the registration worker and drain callbacks.
-    helper::ob_callbacks::Shutdown();
+    // ObRegisterCallbacks feature is disconnected (2026-12-29): the implementation
+    // remains in ob_callbacks.hpp but is not initialized, dispatched or shut down.
     helper::remote_call::Shutdown();
     helper::process::ReapDllCleanup(TRUE);
 
@@ -33,7 +32,7 @@ VOID DriverUnloadRoutine(
     //
     PDEVICE_OBJECT device = g_ControlDeviceObject;
     g_ControlDeviceObject = nullptr;
-    helper::ioctl::UnregisterIoctlRoutine(device, L"\\DosDevices\\MyDriver");
+    helper::ioctl::UnregisterIoctlRoutine(device, helper::naming::Config().DosName);
 }
 
 extern "C"
@@ -46,20 +45,26 @@ NTSTATUS DriverEntry(
 
     // Record driver load start time for diagnostics telemetry
     helper::diagnostics::RecordDriverStart();
-    helper::ob_callbacks::PrepareDiagnostics();
 
     // Initialize request rundown, user-function call tracking and DLL cleanup
     helper::lifecycle::Initialize();
+    helper::auth::Initialize();
+    // P0-2: seed-based device/driver names and IOCTL code translation
+    helper::naming::Initialize();
+    // P2-11: shared-memory command channel state
+    helper::channel::Initialize();
     helper::remote_call::Initialize();
     helper::manual_map::Initialize();
     helper::process::InitializeDllCleanup();
+
+    auto& names = helper::naming::Config();
 
     // A normal load uses its owning driver object. Keep the dynamic path
     // for callers that do not supply one, with the same device/IOCTL ABI.
     PDRIVER_OBJECT target_driver = DriverObject;
     if (target_driver == nullptr)
     {
-        NTSTATUS status = helper::driver::CreateDriver(L"\\Driver\\MyDriver2", &target_driver);
+        NTSTATUS status = helper::driver::CreateDriver(names.DriverName, &target_driver);
         if (!NT_SUCCESS(status)) return status;
     }
 
@@ -78,8 +83,8 @@ NTSTATUS DriverEntry(
 
     NTSTATUS status = helper::ioctl::RegisterIoctlRoutine(
         target_driver,
-        L"\\Device\\MyDriver",
-        L"\\DosDevices\\MyDriver",
+        names.DeviceName,
+        names.DosName,
         &g_ControlDeviceObject
     );
     if (!NT_SUCCESS(status))
@@ -87,6 +92,7 @@ NTSTATUS DriverEntry(
         if (DriverObject == nullptr) IoDeleteDriver(target_driver);
         g_ControlDeviceObject = nullptr;
     }
-    // OB observers start unregistered. The global control IOCTL starts registration explicitly.
+    // ObRegisterCallbacks feature is disconnected (2026-12-29): ob_callbacks.hpp
+    // is kept in the tree but not included, initialized or dispatched by this driver.
     return status;
 }

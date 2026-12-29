@@ -26,6 +26,10 @@ namespace helper { namespace process_object {
         case 22631UL: return 0xB80UL;
         case 26100UL: return 0x840UL;
         case 26200UL: return 0x840UL;
+        // Windows 11 26H2 (build 26300) is an enablement release over the 26100
+        // kernel binary (ntoskrnl 10.0.26100.10248 on the test machine), so the
+        // _EPROCESS extent matches 26100/26200 (0x840). Vergilius 26H2: 0x840.
+        case 26300UL: return 0x840UL;
         default: return 0;
         }
     }

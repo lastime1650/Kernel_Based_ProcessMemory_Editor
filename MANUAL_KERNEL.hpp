@@ -44,6 +44,7 @@
 
 #include "helper.hpp"
 #include "manual_map_protocol.h"
+#include "APC.hpp"
 #include <ntstrsafe.h>
 
 namespace helper { namespace manual_map {
@@ -464,23 +465,40 @@ inline bool MkmImageString(PUCHAR img, ULONG rva, ULONG img_sz, ULONG capacity =
     return false;
 }
 
-// Called while attached. Copy only within the module's validated image extent.
-inline NTSTATUS MkmCopyExportString(PUCHAR base, ULONG rva, ULONG image_size,
+// Reads target-process memory with MmCopyVirtualMemory. This driver is
+// manually mapped (its exception directory is not registered), so a
+// __try/__except around a direct user read cannot catch a fault (0x1E).
+inline NTSTATUS MkmReadTarget(PEPROCESS target, const VOID* user_address, VOID* local, SIZE_T size)
+{
+    if (!target || !user_address || !local || !size) return STATUS_INVALID_PARAMETER;
+    SIZE_T copied = 0;
+    NTSTATUS copy_status = MmCopyVirtualMemory(target, const_cast<PVOID>(user_address),
+        PsGetCurrentProcess(), local, size, KernelMode, &copied);
+    if (!NT_SUCCESS(copy_status)) return copy_status;
+    return copied == size ? STATUS_SUCCESS : STATUS_PARTIAL_COPY;
+}
+
+// Reads the export string from the target process with MmCopyVirtualMemory.
+inline NTSTATUS MkmCopyExportString(PEPROCESS target, PUCHAR base, ULONG rva, ULONG image_size,
     PCHAR output, ULONG capacity, _Inout_ ULONG* failcode, PCHAR failmessage = nullptr)
 {
-    if (!capacity || !MkmRvaOk(rva, 1, image_size))
+    if (!target || !capacity || !MkmRvaOk(rva, 1, image_size))
         return MkmFail(STATUS_INVALID_IMAGE_FORMAT, failcode, MKM_FAIL_EXPORT_STRING_RANGE, failmessage, "Export string source range/output capacity is invalid before reading; module_base=%p; string_RVA=0x%lX; validated_extent=0x%lX; output=%p; capacity=%lu.", base, rva, image_size, output, capacity);
     const ULONG available = image_size - rva;
-    const ULONG count = available < capacity ? available : capacity;
-    __try {
-        for (ULONG i = 0; i < count; ++i) {
-            ProbeForRead(base + rva + i, 1, 1);
-            output[i] = static_cast<CHAR>(base[rva + i]);
-            if (!output[i]) return STATUS_SUCCESS;
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) { return MkmFail(GetExceptionCode(), failcode, MKM_FAIL_EXPORT_STRING_EXCEPTION, failmessage, "Exception during ProbeForRead/export string copy; module_base=%p; string_RVA=0x%lX; validated_extent=0x%lX; output_capacity=%lu; maximum_read=%lu.", base, rva, image_size, capacity, count); }
+    ULONG count = available < capacity ? available : capacity;
+    CHAR local[512] = {};
+    if (count > sizeof(local)) count = sizeof(local);
+    SIZE_T copied = 0;
+    NTSTATUS copy_status = MmCopyVirtualMemory(target, base + rva, PsGetCurrentProcess(),
+        local, count, KernelMode, &copied);
+    if (!NT_SUCCESS(copy_status) || copied == 0)
+        return MkmFail(NT_SUCCESS(copy_status) ? STATUS_PARTIAL_COPY : copy_status, failcode, MKM_FAIL_EXPORT_STRING_EXCEPTION, failmessage, "MmCopyVirtualMemory failed during export string copy; module_base=%p; string_RVA=0x%lX; validated_extent=0x%lX; output_capacity=%lu; maximum_read=%lu; copied=%llu; status=0x%08lX.", base, rva, image_size, capacity, count, static_cast<ULONGLONG>(copied), static_cast<ULONG>(copy_status));
+    for (ULONG i = 0; i < copied; ++i) {
+        output[i] = local[i];
+        if (!local[i]) return STATUS_SUCCESS;
+    }
     output[capacity - 1] = '\0';
-    return MkmFail(STATUS_INVALID_IMAGE_FORMAT, failcode, MKM_FAIL_EXPORT_STRING_UNTERMINATED, failmessage, "Export string has no NUL within the validated bound; module_base=%p; string_RVA=0x%lX; validated_extent=0x%lX; capacity=%lu; scanned_bytes=%lu.", base, rva, image_size, capacity, count);
+    return MkmFail(STATUS_INVALID_IMAGE_FORMAT, failcode, MKM_FAIL_EXPORT_STRING_UNTERMINATED, failmessage, "Export string has no NUL within the validated bound; module_base=%p; string_RVA=0x%lX; validated_extent=0x%lX; capacity=%lu; scanned_bytes=%llu.", base, rva, image_size, capacity, static_cast<ULONGLONG>(copied));
 }
 
 inline PCSTR MkmProtectionName(ULONG protection)
@@ -778,6 +796,25 @@ inline bool MkmApiSetRange(ULONG offset, SIZE_T bytes, ULONG size)
            bytes <= static_cast<SIZE_T>(size - offset);
 }
 
+// Prefix before the trailing "-<number>" of a versioned API-set contract name.
+// Returns false when the name has no numeric version suffix.
+inline bool MkmApiSetVersionPrefix(PCSTR query, ULONG qlen, _Out_ ULONG* prefix_len)
+{
+    if (!prefix_len) return false;
+    *prefix_len = 0;
+    if (!query || qlen <= 5) return false;
+    ULONG dash = 0;
+    for (ULONG i = qlen; i > 0; --i) {
+        if (query[i - 1] == '-') { dash = i - 1; break; }
+    }
+    if (dash <= 4 || dash + 1 >= qlen) return false;
+    for (ULONG i = dash + 1; i < qlen; ++i) {
+        if (query[i] < '0' || query[i] > '9') return false;
+    }
+    *prefix_len = dash;
+    return true;
+}
+
 // Parse an immutable, bounded kernel snapshot. No target pointers are used here.
 inline bool MkmResolveApiSetNamespace(
     _In_ PUCHAR ns_base, _In_ ULONG ns_size, _In_ PCSTR api_name,
@@ -812,6 +849,8 @@ inline bool MkmResolveApiSetNamespace(
         !MkmApiSetRange(ns.EntryOffset, 0, ns_size) ||
         ns.Count > (ns_size - ns.EntryOffset) / sizeof(MKM_APISET_ENTRY)) return MkmReject(failcode, MKM_FAIL_APISET_NAMESPACE_HEADER, failmessage, "Invalid API-set v6 snapshot header; Version=%lu; Size=%lu; snapshot_size=%lu; Count=%lu; EntryOffset=0x%lX; entry_bytes=%llu; required_version=6; entry_alignment=%llu.", ns.Version, ns.Size, ns_size, ns.Count, ns.EntryOffset, static_cast<ULONGLONG>(sizeof(MKM_APISET_ENTRY)), static_cast<ULONGLONG>(sizeof(ULONG)));
 
+    // 1) Exact contract name (case-insensitive).
+    ULONG match_index = MAXULONG;
     for (ULONG i = 0; i < ns.Count; ++i) {
         MKM_APISET_ENTRY entry;
         RtlCopyMemory(&entry, ns_base + ns.EntryOffset +
@@ -821,50 +860,102 @@ inline bool MkmResolveApiSetNamespace(
             !MkmApiSetRange(entry.NameOffset, entry.NameLength, ns_size)) continue;
         PCWSTR name = reinterpret_cast<PCWSTR>(ns_base + entry.NameOffset);
         if (!MkmExactMatchW(query, qlen, name, entry.NameLength / sizeof(WCHAR))) continue;
+        match_index = i;
+        break;
+    }
 
-        if (!entry.ValueCount || entry.ValueOffset % sizeof(ULONG) ||
-            !MkmApiSetRange(entry.ValueOffset, 0, ns_size) ||
-            entry.ValueCount > (ns_size - entry.ValueOffset) / sizeof(MKM_APISET_VALUE)) return MkmReject(failcode, MKM_FAIL_APISET_NAMESPACE_VALUE_TABLE, failmessage, "Invalid API-set host value table; contract=%.259s; entry_index=%lu; ValueOffset=0x%lX; ValueCount=%lu; value_bytes=%llu; namespace_size=%lu.", query, i, entry.ValueOffset, entry.ValueCount, static_cast<ULONGLONG>(sizeof(MKM_APISET_VALUE)), ns_size);
-
-        ULONG best_offset = 0, best_length = 0;
-        bool got_default = false;
-        for (ULONG v = 0; v < entry.ValueCount; ++v) {
-            MKM_APISET_VALUE value;
-            RtlCopyMemory(&value, ns_base + entry.ValueOffset +
-                static_cast<SIZE_T>(v) * sizeof(value), sizeof(value));
-            if (!value.ValueLength || value.ValueLength % sizeof(WCHAR) ||
-                value.ValueOffset % sizeof(WCHAR) ||
-                !MkmApiSetRange(value.ValueOffset, value.ValueLength, ns_size) ||
-                value.NameLength % sizeof(WCHAR) ||
-                (value.NameLength && (value.NameOffset % sizeof(WCHAR) ||
-                 !MkmApiSetRange(value.NameOffset, value.NameLength, ns_size)))) continue;
-
-            const ULONG chars = value.ValueLength / sizeof(WCHAR);
-            PCWSTR host = reinterpret_cast<PCWSTR>(ns_base + value.ValueOffset);
-            bool ascii = true;
-            for (ULONG c = 0; c < chars; ++c) {
-                if (!host[c] || static_cast<USHORT>(host[c]) > 0x7f) { ascii = false; break; }
-            }
-            if (!ascii) continue;
-            // Requested compatibility policy: default first, otherwise last valid alias.
-            if (!value.NameLength || !got_default) {
-                best_offset = value.ValueOffset;
-                best_length = value.ValueLength;
-                if (!value.NameLength) got_default = true;
+    // 2) Version-tolerant fallback, matching the Windows loader: when the exact
+    //    contract version is absent (build 26100 schema has ...-l1-1-3 but not
+    //    ...-l1-1-0), resolve to the highest version sharing the name prefix
+    //    before the trailing "-<number>" (Entry.HashedLength bytes).
+    if (match_index == MAXULONG) {
+        ULONG prefix_len = 0;
+        if (MkmApiSetVersionPrefix(query, qlen, &prefix_len)) {
+            ULONG best_version = 0;
+            for (ULONG i = 0; i < ns.Count; ++i) {
+                MKM_APISET_ENTRY entry;
+                RtlCopyMemory(&entry, ns_base + ns.EntryOffset +
+                    static_cast<SIZE_T>(i) * sizeof(entry), sizeof(entry));
+                if (!entry.NameLength || entry.NameLength % sizeof(WCHAR) ||
+                    entry.NameOffset % sizeof(WCHAR) ||
+                    !MkmApiSetRange(entry.NameOffset, entry.NameLength, ns_size)) continue;
+                const ULONG entry_chars = entry.NameLength / sizeof(WCHAR);
+                if (entry_chars <= prefix_len + 1 ||
+                    entry.HashedLength != prefix_len * sizeof(WCHAR)) continue;
+                PCWSTR name = reinterpret_cast<PCWSTR>(ns_base + entry.NameOffset);
+                bool same = true;
+                for (ULONG c = 0; c < prefix_len; ++c) {
+                    if (static_cast<USHORT>(name[c]) > 0x7f ||
+                        MkmAsciiLower(static_cast<UCHAR>(query[c])) !=
+                        MkmAsciiLower(static_cast<UCHAR>(name[c]))) { same = false; break; }
+                }
+                if (!same) continue;
+                ULONG version = 0;
+                bool digits = true;
+                for (ULONG c = prefix_len + 1; c < entry_chars; ++c) {
+                    const WCHAR ch = name[c];
+                    if (ch < L'0' || ch > L'9' || version > 0x19999999UL) { digits = false; break; }
+                    version = version * 10 + static_cast<ULONG>(ch - L'0');
+                }
+                if (!digits) continue;
+                if (match_index == MAXULONG || version > best_version) {
+                    match_index = i;
+                    best_version = version;
+                }
             }
         }
-        if (!best_length) return MkmReject(failcode, MKM_FAIL_APISET_NAMESPACE_HOST_NOT_FOUND, failmessage, "API-set contract matched but no bounded valid ASCII host was found; contract=%.259s; entry_index=%lu; ValueCount=%lu; ValueOffset=0x%lX; namespace_size=%lu.", query, i, entry.ValueCount, entry.ValueOffset, ns_size);
-        PCWSTR host = reinterpret_cast<PCWSTR>(ns_base + best_offset);
-        const ULONG chars = best_length / sizeof(WCHAR);
-        if (chars >= out_max) return MkmReject(failcode, MKM_FAIL_APISET_NAMESPACE_HOST_LENGTH, failmessage, "API-set host does not fit output buffer; contract=%.259s; entry_index=%lu; host_utf16_chars=%lu; output_capacity=%lu; chosen_offset=0x%lX; chosen_bytes=%lu.", query, i, chars, out_max, best_offset, best_length);
-        for (ULONG c = 0; c < chars; ++c) out_name[c] = static_cast<CHAR>(host[c]);
-        out_name[chars] = '\0';
-        return true;
     }
-    return MkmReject(failcode, MKM_FAIL_APISET_NAMESPACE_CONTRACT_NOT_FOUND, failmessage, "API-set contract was not found in target namespace snapshot; contract=%.259s; entry_count=%lu; namespace_size=%lu; EntryOffset=0x%lX.", query, ns.Count, ns_size, ns.EntryOffset);
+
+    if (match_index == MAXULONG) return MkmReject(failcode, MKM_FAIL_APISET_NAMESPACE_CONTRACT_NOT_FOUND, failmessage, "API-set contract was not found in target namespace snapshot (exact and prefix-version match); contract=%.259s; entry_count=%lu; namespace_size=%lu; EntryOffset=0x%lX.", query, ns.Count, ns_size, ns.EntryOffset);
+
+    MKM_APISET_ENTRY entry;
+    RtlCopyMemory(&entry, ns_base + ns.EntryOffset +
+        static_cast<SIZE_T>(match_index) * sizeof(entry), sizeof(entry));
+    const ULONG i = match_index;
+
+    if (!entry.ValueCount || entry.ValueOffset % sizeof(ULONG) ||
+        !MkmApiSetRange(entry.ValueOffset, 0, ns_size) ||
+        entry.ValueCount > (ns_size - entry.ValueOffset) / sizeof(MKM_APISET_VALUE)) return MkmReject(failcode, MKM_FAIL_APISET_NAMESPACE_VALUE_TABLE, failmessage, "Invalid API-set host value table; contract=%.259s; entry_index=%lu; ValueOffset=0x%lX; ValueCount=%lu; value_bytes=%llu; namespace_size=%lu.", query, i, entry.ValueOffset, entry.ValueCount, static_cast<ULONGLONG>(sizeof(MKM_APISET_VALUE)), ns_size);
+
+    ULONG best_offset = 0, best_length = 0;
+    bool got_default = false;
+    for (ULONG v = 0; v < entry.ValueCount; ++v) {
+        MKM_APISET_VALUE value;
+        RtlCopyMemory(&value, ns_base + entry.ValueOffset +
+            static_cast<SIZE_T>(v) * sizeof(value), sizeof(value));
+        if (!value.ValueLength || value.ValueLength % sizeof(WCHAR) ||
+            value.ValueOffset % sizeof(WCHAR) ||
+            !MkmApiSetRange(value.ValueOffset, value.ValueLength, ns_size) ||
+            value.NameLength % sizeof(WCHAR) ||
+            (value.NameLength && (value.NameOffset % sizeof(WCHAR) ||
+             !MkmApiSetRange(value.NameOffset, value.NameLength, ns_size)))) continue;
+
+        const ULONG chars = value.ValueLength / sizeof(WCHAR);
+        PCWSTR host = reinterpret_cast<PCWSTR>(ns_base + value.ValueOffset);
+        bool ascii = true;
+        for (ULONG c = 0; c < chars; ++c) {
+            if (!host[c] || static_cast<USHORT>(host[c]) > 0x7f) { ascii = false; break; }
+        }
+        if (!ascii) continue;
+        // Requested compatibility policy: default first, otherwise last valid alias.
+        if (!value.NameLength || !got_default) {
+            best_offset = value.ValueOffset;
+            best_length = value.ValueLength;
+            if (!value.NameLength) got_default = true;
+        }
+    }
+    if (!best_length) return MkmReject(failcode, MKM_FAIL_APISET_NAMESPACE_HOST_NOT_FOUND, failmessage, "API-set contract matched but no bounded valid ASCII host was found; contract=%.259s; entry_index=%lu; ValueCount=%lu; ValueOffset=0x%lX; namespace_size=%lu.", query, i, entry.ValueCount, entry.ValueOffset, ns_size);
+    PCWSTR host = reinterpret_cast<PCWSTR>(ns_base + best_offset);
+    const ULONG chars = best_length / sizeof(WCHAR);
+    if (chars >= out_max) return MkmReject(failcode, MKM_FAIL_APISET_NAMESPACE_HOST_LENGTH, failmessage, "API-set host does not fit output buffer; contract=%.259s; entry_index=%lu; host_utf16_chars=%lu; output_capacity=%lu; chosen_offset=0x%lX; chosen_bytes=%lu.", query, i, chars, out_max, best_offset, best_length);
+    for (ULONG c = 0; c < chars; ++c) out_name[c] = static_cast<CHAR>(host[c]);
+    out_name[chars] = '\0';
+    return true;
 }
 
-// Caller must already be attached to target at PASSIVE_LEVEL.
+// Reads the target PEB / API-set namespace with MmCopyVirtualMemory.
+// No process attachment is required (and no __try: the mapped driver has
+// no exception directory registered).
 inline bool MkmResolveApiSetAttached(
     _In_ PEPROCESS target, _In_ PCSTR api_name,
     _Out_ PCHAR out_name, _In_ ULONG out_max, _Inout_ ULONG* failcode, PCHAR failmessage = nullptr)
@@ -874,27 +965,30 @@ inline bool MkmResolveApiSetAttached(
     if (!target || !api_name) return MkmReject(failcode, MKM_FAIL_APISET_ATTACHED_INPUT, failmessage, "Attached API-set resolver input is invalid; target=%p; contract_pointer=%p.", target, api_name);
     PUCHAR snapshot = nullptr;
     bool found = false;
-    __try {
-        PPEB peb = PsGetProcessPeb(target);
-        if (!peb) { MkmSetFailcode(failcode, MKM_FAIL_APISET_ATTACHED_PEB, failmessage, "PsGetProcessPeb(target=%p) returned NULL while resolving API-set; contract=%.259s.", target, api_name); __leave; }
-        const SIZE_T peb_bytes = FIELD_OFFSET(PEB, ApiSetMap) + sizeof(PVOID);
-        if (!MkmUserRange(reinterpret_cast<ULONGLONG>(peb), peb_bytes)) { MkmSetFailcode(failcode, MKM_FAIL_APISET_ATTACHED_PEB_RANGE, failmessage, "Target PEB user range is invalid before ProbeForRead; target=%p; peb=%p; required_bytes=%llu; highest_user=%p; contract=%.259s.", target, peb, static_cast<ULONGLONG>(peb_bytes), MmHighestUserAddress, api_name); __leave; }
-        ProbeForRead(peb, peb_bytes, sizeof(PVOID));
-        PUCHAR ns_base = nullptr;
-        RtlCopyMemory(&ns_base, &peb->ApiSetMap, sizeof(ns_base));
-        if (!MkmUserRange(reinterpret_cast<ULONGLONG>(ns_base), sizeof(MKM_APISET_NS))) { MkmSetFailcode(failcode, MKM_FAIL_APISET_ATTACHED_NAMESPACE_RANGE, failmessage, "Target PEB.ApiSetMap user range is invalid before reading namespace; target=%p; peb=%p; ApiSetMap=%p; required_header_bytes=%llu; contract=%.259s.", target, peb, ns_base, static_cast<ULONGLONG>(sizeof(MKM_APISET_NS)), api_name); __leave; }
-        ProbeForRead(ns_base, sizeof(MKM_APISET_NS), sizeof(ULONG));
-        MKM_APISET_NS ns;
-        RtlCopyMemory(&ns, ns_base, sizeof(ns));
-        if (ns.Version != 6 || ns.Size < sizeof(ns) || ns.Size > MKM_MAX_APISET_SIZE ||
-            !MkmUserRange(reinterpret_cast<ULONGLONG>(ns_base), ns.Size)) { MkmSetFailcode(failcode, MKM_FAIL_APISET_ATTACHED_HEADER, failmessage, "Invalid target API-set namespace header/range; namespace=%p; Version=%lu; Size=%lu; minimum=%llu; maximum=%lu; highest_user=%p; contract=%.259s.", ns_base, ns.Version, ns.Size, static_cast<ULONGLONG>(sizeof(ns)), MKM_MAX_APISET_SIZE, MmHighestUserAddress, api_name); __leave; }
-        snapshot = static_cast<PUCHAR>(MkmAlloc(ns.Size, MKM_TAG_APISET));
-        if (!snapshot) { MkmSetFailcode(failcode, MKM_FAIL_APISET_ATTACHED_ALLOC, failmessage, "ExAllocatePool2(PAGED, API-set snapshot) returned NULL; target=%p; namespace=%p; bytes=%lu; tag=0x%08lX; contract=%.259s.", target, ns_base, ns.Size, static_cast<ULONG>(MKM_TAG_APISET), api_name); __leave; }
-        ProbeForRead(ns_base, ns.Size, sizeof(ULONG));
-        RtlCopyMemory(snapshot, ns_base, ns.Size);
-        found = MkmResolveApiSetNamespace(snapshot, ns.Size, api_name, out_name, out_max, failcode, failmessage);
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER) { MkmSetFailcode(failcode, MKM_FAIL_APISET_ATTACHED_EXCEPTION, failmessage, "Exception during target PEB/API-set ProbeForRead or snapshot copy; target=%p; snapshot=%p; contract=%.259s; exception=%s(0x%08lX).", target, snapshot, api_name, MkmStatusName(GetExceptionCode()), static_cast<ULONG>(GetExceptionCode())); found = false; }
+    PPEB peb = PsGetProcessPeb(target);
+    const SIZE_T peb_bytes = FIELD_OFFSET(PEB, ApiSetMap) + sizeof(PVOID);
+    PUCHAR ns_base = nullptr;
+    MKM_APISET_NS ns = {};
+    SIZE_T copied = 0;
+    NTSTATUS copy_status = STATUS_SUCCESS;
+    if (!peb) { MkmSetFailcode(failcode, MKM_FAIL_APISET_ATTACHED_PEB, failmessage, "PsGetProcessPeb(target=%p) returned NULL while resolving API-set; contract=%.259s.", target, api_name); goto done; }
+    if (!MkmUserRange(reinterpret_cast<ULONGLONG>(peb), peb_bytes)) { MkmSetFailcode(failcode, MKM_FAIL_APISET_ATTACHED_PEB_RANGE, failmessage, "Target PEB user range is invalid before reading ApiSetMap; target=%p; peb=%p; required_bytes=%llu; highest_user=%p; contract=%.259s.", target, peb, static_cast<ULONGLONG>(peb_bytes), MmHighestUserAddress, api_name); goto done; }
+    copied = 0;
+    copy_status = MmCopyVirtualMemory(target, reinterpret_cast<PUCHAR>(peb) + FIELD_OFFSET(PEB, ApiSetMap), PsGetCurrentProcess(), &ns_base, sizeof(ns_base), KernelMode, &copied);
+    if (!NT_SUCCESS(copy_status) || copied != sizeof(ns_base)) { MkmSetFailcode(failcode, MKM_FAIL_APISET_ATTACHED_PEB_RANGE, failmessage, "MmCopyVirtualMemory failed reading target PEB.ApiSetMap; target=%p; peb=%p; copied=%llu; status=0x%08lX; contract=%.259s.", target, peb, static_cast<ULONGLONG>(copied), static_cast<ULONG>(copy_status), api_name); goto done; }
+    if (!MkmUserRange(reinterpret_cast<ULONGLONG>(ns_base), sizeof(MKM_APISET_NS))) { MkmSetFailcode(failcode, MKM_FAIL_APISET_ATTACHED_NAMESPACE_RANGE, failmessage, "Target PEB.ApiSetMap user range is invalid before reading namespace; target=%p; peb=%p; ApiSetMap=%p; required_header_bytes=%llu; contract=%.259s.", target, peb, ns_base, static_cast<ULONGLONG>(sizeof(MKM_APISET_NS)), api_name); goto done; }
+    copied = 0;
+    copy_status = MmCopyVirtualMemory(target, ns_base, PsGetCurrentProcess(), &ns, sizeof(ns), KernelMode, &copied);
+    if (!NT_SUCCESS(copy_status) || copied != sizeof(ns)) { MkmSetFailcode(failcode, MKM_FAIL_APISET_ATTACHED_HEADER, failmessage, "MmCopyVirtualMemory failed reading API-set namespace header; namespace=%p; copied=%llu; status=0x%08lX; contract=%.259s.", ns_base, static_cast<ULONGLONG>(copied), static_cast<ULONG>(copy_status), api_name); goto done; }
+    if (ns.Version != 6 || ns.Size < sizeof(ns) || ns.Size > MKM_MAX_APISET_SIZE ||
+        !MkmUserRange(reinterpret_cast<ULONGLONG>(ns_base), ns.Size)) { MkmSetFailcode(failcode, MKM_FAIL_APISET_ATTACHED_HEADER, failmessage, "Invalid target API-set namespace header/range; namespace=%p; Version=%lu; Size=%lu; minimum=%llu; maximum=%lu; highest_user=%p; contract=%.259s.", ns_base, ns.Version, ns.Size, static_cast<ULONGLONG>(sizeof(ns)), MKM_MAX_APISET_SIZE, MmHighestUserAddress, api_name); goto done; }
+    snapshot = static_cast<PUCHAR>(MkmAlloc(ns.Size, MKM_TAG_APISET));
+    if (!snapshot) { MkmSetFailcode(failcode, MKM_FAIL_APISET_ATTACHED_ALLOC, failmessage, "ExAllocatePool2(PAGED, API-set snapshot) returned NULL; target=%p; namespace=%p; bytes=%lu; tag=0x%08lX; contract=%.259s.", target, ns_base, ns.Size, static_cast<ULONG>(MKM_TAG_APISET), api_name); goto done; }
+    copied = 0;
+    copy_status = MmCopyVirtualMemory(target, ns_base, PsGetCurrentProcess(), snapshot, ns.Size, KernelMode, &copied);
+    if (!NT_SUCCESS(copy_status) || copied != ns.Size) { MkmSetFailcode(failcode, MKM_FAIL_APISET_ATTACHED_EXCEPTION, failmessage, "MmCopyVirtualMemory failed copying API-set namespace snapshot; target=%p; snapshot=%p; namespace=%p; bytes=%lu; copied=%llu; status=0x%08lX; contract=%.259s.", target, snapshot, ns_base, ns.Size, static_cast<ULONGLONG>(copied), static_cast<ULONG>(copy_status), api_name); goto done; }
+    found = MkmResolveApiSetNamespace(snapshot, ns.Size, api_name, out_name, out_max, failcode, failmessage);
+done:
     MkmFree(snapshot, MKM_TAG_APISET);
     if (!found) out_name[0] = '\0';
     return found;
@@ -907,57 +1001,84 @@ inline PVOID MkmFindModule(_In_ PEPROCESS target, _In_ PCSTR ansi_name, _Inout_ 
     CHAR resolved[260] = {};
     if (MkmIsApiSet(ansi_name)) {
         if (!MkmResolveApiSetAttached(target, ansi_name, resolved, sizeof(resolved), failcode, failmessage)) {
-            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+            VENICE_LOG(DPFLTR_ERROR_LEVEL,
                 "[MKM] Module: API set resolution failed: %s\n", ansi_name);
             return nullptr;
         }
-        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_TRACE_LEVEL,
+        VENICE_LOG(DPFLTR_TRACE_LEVEL,
             "[MKM] Module: %s -> %s\n", ansi_name, resolved);
         ansi_name = resolved;
     }
+    PPEB peb = PsGetProcessPeb(target);
+    if (!peb) { MkmSetFailcode(failcode, MKM_FAIL_MODULE_PEB, failmessage, "PsGetProcessPeb(target=%p) returned NULL during loaded module lookup; module=%.259s.", target, ansi_name); return nullptr; }
+
+    // The mapped driver has no exception directory registered: read the
+    // target PEB/LDR list with MmCopyVirtualMemory instead of attached
+    // direct access (a fault there would bugcheck 0x1E).
+    // A freshly created process may still be loading its modules (only
+    // ntdll/kernel32/kernelbase at first), so the walk is retried briefly.
     PVOID result = nullptr;
-    __try {
-        PPEB peb = PsGetProcessPeb(target);
-        if (!peb) { MkmSetFailcode(failcode, MKM_FAIL_MODULE_PEB, failmessage, "PsGetProcessPeb(target=%p) returned NULL during loaded module lookup; module=%.259s.", target, ansi_name); __leave; }
-        ProbeForRead(peb, sizeof(PEB), sizeof(PVOID));
+    for (ULONG attempt = 0; attempt < 10 && !result; ++attempt)
+    {
+        if (attempt)
+        {
+            LARGE_INTEGER delay;
+            delay.QuadPart = -50000; // 5 ms
+            KeDelayExecutionThread(KernelMode, FALSE, &delay);
+        }
 
-        PEB local_peb; RtlCopyMemory(&local_peb, peb, sizeof(PEB));
+        PVOID ldr_user = nullptr;
+        SIZE_T copied = 0;
+        NTSTATUS copy_status = MmCopyVirtualMemory(target,
+            reinterpret_cast<PUCHAR>(peb) + FIELD_OFFSET(PEB, Ldr), PsGetCurrentProcess(),
+            &ldr_user, sizeof(ldr_user), KernelMode, &copied);
+        if (!NT_SUCCESS(copy_status) || copied != sizeof(ldr_user) || !ldr_user)
+        {
+            MkmSetFailcode(failcode, MKM_FAIL_MODULE_LDR, failmessage, "Target PEB.Ldr is NULL or unreadable; target=%p; peb=%p; copied=%llu; status=0x%08lX; module=%.259s.", target, peb, static_cast<ULONGLONG>(copied), static_cast<ULONG>(copy_status), ansi_name);
+            return nullptr;
+        }
 
-        PPEB_LDR_DATA ldr_user = local_peb.Ldr;
-        if (!ldr_user) { MkmSetFailcode(failcode, MKM_FAIL_MODULE_LDR, failmessage, "Target PEB.Ldr is NULL; target=%p; peb=%p; module=%.259s.", target, peb, ansi_name); __leave; }
-        ProbeForRead(ldr_user, sizeof(PEB_LDR_DATA), sizeof(PVOID));
+        PEB_LDR_DATA local_ldr = {};
+        copied = 0;
+        copy_status = MmCopyVirtualMemory(target, ldr_user, PsGetCurrentProcess(),
+            &local_ldr, sizeof(local_ldr), KernelMode, &copied);
+        if (!NT_SUCCESS(copy_status) || copied != sizeof(local_ldr))
+        {
+            MkmSetFailcode(failcode, MKM_FAIL_MODULE_EXCEPTION, failmessage, "MmCopyVirtualMemory failed reading target PEB_LDR_DATA; target=%p; ldr=%p; copied=%llu; status=0x%08lX; module=%.259s.", target, ldr_user, static_cast<ULONGLONG>(copied), static_cast<ULONG>(copy_status), ansi_name);
+            return nullptr;
+        }
 
-        PEB_LDR_DATA local_ldr; RtlCopyMemory(&local_ldr, ldr_user, sizeof(PEB_LDR_DATA));
-
-        // InMemoryOrderModuleList의 센티넬 주소 (유저 VA)
-        PLIST_ENTRY head = &ldr_user->InMemoryOrderModuleList;
+        // InMemoryOrderModuleList sentinel address (user VA)
+        PLIST_ENTRY head = reinterpret_cast<PLIST_ENTRY>(reinterpret_cast<PUCHAR>(ldr_user) + FIELD_OFFSET(PEB_LDR_DATA, InMemoryOrderModuleList));
         PLIST_ENTRY cur  = local_ldr.InMemoryOrderModuleList.Flink;
 
         for (ULONG guard = 0; cur && cur != head && guard < 512; ++guard)
         {
             auto* ent = CONTAINING_RECORD(cur, LDR_DATA_TABLE_ENTRY, InMemoryOrderLinks);
-            ProbeForRead(ent, sizeof(LDR_DATA_TABLE_ENTRY), sizeof(PVOID));
+            LDR_DATA_TABLE_ENTRY e = {};
+            copied = 0;
+            copy_status = MmCopyVirtualMemory(target, ent, PsGetCurrentProcess(), &e, sizeof(e), KernelMode, &copied);
+            if (!NT_SUCCESS(copy_status) || copied != sizeof(e))
+                break; // list changed under us; retry the walk
 
-            LDR_DATA_TABLE_ENTRY e; RtlCopyMemory(&e, ent, sizeof(e));
-
-            // BaseDllName.Buffer는 유저 VA — 별도로 읽음
+            // BaseDllName.Buffer is a user VA; read it separately.
             WCHAR wname[260] = {};
-            const USHORT wlen = e.BaseDllName.Length;
+            USHORT wlen = e.BaseDllName.Length;
             if (e.BaseDllName.Buffer && wlen && wlen <= 258 * sizeof(WCHAR) &&
                 wlen <= e.BaseDllName.MaximumLength && !(wlen % sizeof(WCHAR))) {
-                ProbeForRead(e.BaseDllName.Buffer, wlen, sizeof(WCHAR));
-                RtlCopyMemory(wname, e.BaseDllName.Buffer, wlen);
+                copied = 0;
+                copy_status = MmCopyVirtualMemory(target, e.BaseDllName.Buffer, PsGetCurrentProcess(), wname, wlen, KernelMode, &copied);
+                if (!NT_SUCCESS(copy_status) || copied != wlen) wlen = 0;
             }
 
-            if (wlen <= 258 * sizeof(WCHAR) && !(wlen % sizeof(WCHAR)) &&
+            if (wlen && wlen <= 258 * sizeof(WCHAR) && !(wlen % sizeof(WCHAR)) &&
                 MkmMatchW(ansi_name, wname, wlen)) {
-                result = e.DllBase; __leave;
+                result = e.DllBase; break;
             }
             cur = e.InMemoryOrderLinks.Flink;
         }
     }
-    __except (EXCEPTION_EXECUTE_HANDLER) { MkmSetFailcode(failcode, MKM_FAIL_MODULE_EXCEPTION, failmessage, "Exception while reading target PEB/LDR/module name list; target=%p; module=%.259s; exception=%s(0x%08lX); only already loaded modules are resolved.", target, ansi_name, MkmStatusName(GetExceptionCode()), static_cast<ULONG>(GetExceptionCode())); result = nullptr; }
-    if (!result) MkmSetFailcode(failcode, MKM_FAIL_MODULE_NOT_FOUND, failmessage, "Requested module was not found in target InMemoryOrderModuleList (bounded to 512 entries); target=%p; module=%.259s; dependency loading is not performed; caller returns STATUS_DLL_NOT_FOUND(0xC0000135).", target, ansi_name);
+    if (!result) MkmSetFailcode(failcode, MKM_FAIL_MODULE_NOT_FOUND, failmessage, "Requested module was not found in target InMemoryOrderModuleList (bounded to 512 entries, 10 attempts); target=%p; module=%.259s; dependency loading is not performed; caller returns STATUS_DLL_NOT_FOUND(0xC0000135).", target, ansi_name);
     return result;
 }
 
@@ -997,40 +1118,46 @@ inline NTSTATUS MkmResolveExport(
     ULONG num_funcs = 0, num_names = 0, ord_base = 0;
     NTSTATUS st = STATUS_ENTRYPOINT_NOT_FOUND;
 
-    __try {
-        ProbeForRead(base, sizeof(HELPER_IMAGE_DOS_HEADER), 1);
-        HELPER_IMAGE_DOS_HEADER dos; RtlCopyMemory(&dos, base, sizeof(dos));
+    do {
+        HELPER_IMAGE_DOS_HEADER dos = {};
+        st = MkmReadTarget(target, base, &dos, sizeof(dos));
+        if (!NT_SUCCESS(st))
+            { st = MkmFail(st, failcode, MKM_FAIL_EXPORT_HEADER_EXCEPTION, failmessage, "MmCopyVirtualMemory failed reading loaded dependency DOS header; module_base=%p; bytes=%llu; status=0x%08lX; symbol=%.255s; ordinal=%u; depth=%lu.", base, static_cast<ULONGLONG>(sizeof(dos)), static_cast<ULONG>(st), func_name ? func_name : "<ordinal>", ordinal, depth); break; }
         if (dos.e_magic != HELPER_IMAGE_DOS_SIGNATURE)
-            { st = MkmFail(STATUS_INVALID_IMAGE_FORMAT, failcode, MKM_FAIL_EXPORT_DOS_SIGNATURE, failmessage, "Loaded dependency DOS signature is invalid; module_base=%p; e_magic=0x%04X; expected=0x%04X; forward_depth=%lu.", base, dos.e_magic, HELPER_IMAGE_DOS_SIGNATURE, depth); __leave; }
+            { st = MkmFail(STATUS_INVALID_IMAGE_FORMAT, failcode, MKM_FAIL_EXPORT_DOS_SIGNATURE, failmessage, "Loaded dependency DOS signature is invalid; module_base=%p; e_magic=0x%04X; expected=0x%04X; forward_depth=%lu.", base, dos.e_magic, HELPER_IMAGE_DOS_SIGNATURE, depth); break; }
 
         if (dos.e_lfanew <= 0 ||
             !MkmUserRange(reinterpret_cast<ULONGLONG>(base),
                 static_cast<ULONGLONG>(dos.e_lfanew) + sizeof(HELPER_IMAGE_NT_HEADERS64)))
-            { st = MkmFail(STATUS_INVALID_IMAGE_FORMAT, failcode, MKM_FAIL_EXPORT_NT_RANGE, failmessage, "Loaded dependency NT header pointer/user range is invalid; module_base=%p; e_lfanew=%ld; nt_bytes=%llu; highest_user=%p.", base, dos.e_lfanew, static_cast<ULONGLONG>(sizeof(HELPER_IMAGE_NT_HEADERS64)), MmHighestUserAddress); __leave; }
+            { st = MkmFail(STATUS_INVALID_IMAGE_FORMAT, failcode, MKM_FAIL_EXPORT_NT_RANGE, failmessage, "Loaded dependency NT header pointer/user range is invalid; module_base=%p; e_lfanew=%ld; nt_bytes=%llu; highest_user=%p.", base, dos.e_lfanew, static_cast<ULONGLONG>(sizeof(HELPER_IMAGE_NT_HEADERS64)), MmHighestUserAddress); break; }
         PUCHAR nt_ptr = base + static_cast<ULONG>(dos.e_lfanew);
-        ProbeForRead(nt_ptr, sizeof(HELPER_IMAGE_NT_HEADERS64), sizeof(ULONG));
-        HELPER_IMAGE_NT_HEADERS64 nth; RtlCopyMemory(&nth, nt_ptr, sizeof(nth));
+        HELPER_IMAGE_NT_HEADERS64 nth = {};
+        st = MkmReadTarget(target, nt_ptr, &nth, sizeof(nth));
+        if (!NT_SUCCESS(st))
+            { st = MkmFail(st, failcode, MKM_FAIL_EXPORT_HEADER_EXCEPTION, failmessage, "MmCopyVirtualMemory failed reading loaded dependency NT headers; module_base=%p; nt_pointer=%p; bytes=%llu; status=0x%08lX.", base, nt_ptr, static_cast<ULONGLONG>(sizeof(nth)), static_cast<ULONG>(st)); break; }
         if (nth.Signature != HELPER_IMAGE_NT_SIGNATURE ||
             nth.OptionalHeader.Magic != HELPER_IMAGE_NT_OPTIONAL_HDR64_MAGIC)
-            { st = MkmFail(STATUS_INVALID_IMAGE_FORMAT, failcode, MKM_FAIL_EXPORT_NT_SIGNATURE, failmessage, "Loaded dependency NT/optional signature mismatch; module_base=%p; nt_pointer=%p; signature=0x%08lX; optional_magic=0x%04X; expected_signature=0x%08lX; expected_magic=0x%04X.", base, nt_ptr, nth.Signature, nth.OptionalHeader.Magic, static_cast<ULONG>(HELPER_IMAGE_NT_SIGNATURE), HELPER_IMAGE_NT_OPTIONAL_HDR64_MAGIC); __leave; }
+            { st = MkmFail(STATUS_INVALID_IMAGE_FORMAT, failcode, MKM_FAIL_EXPORT_NT_SIGNATURE, failmessage, "Loaded dependency NT/optional signature mismatch; module_base=%p; nt_pointer=%p; signature=0x%08lX; optional_magic=0x%04X; expected_signature=0x%08lX; expected_magic=0x%04X.", base, nt_ptr, nth.Signature, nth.OptionalHeader.Magic, static_cast<ULONG>(HELPER_IMAGE_NT_SIGNATURE), HELPER_IMAGE_NT_OPTIONAL_HDR64_MAGIC); break; }
         image_size = nth.OptionalHeader.SizeOfImage;
         if (!image_size || image_size > MKM_MAX_SIZE ||
             !MkmRvaOk(static_cast<ULONG>(dos.e_lfanew), sizeof(nth), image_size) ||
             !MkmUserRange(reinterpret_cast<ULONGLONG>(base), image_size) ||
             nth.FileHeader.SizeOfOptionalHeader < sizeof(HELPER_IMAGE_OPTIONAL_HEADER64) ||
             nth.OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_EXPORT)
-            { st = MkmFail(STATUS_INVALID_IMAGE_FORMAT, failcode, MKM_FAIL_EXPORT_IMAGE_RANGE, failmessage, "Invalid loaded dependency image/NT/directory extent; module_base=%p; image_size=0x%lX; nt_offset=%ld; nt_bytes=%llu; optional_header_bytes=%u; required_optional_bytes=%llu; directory_count=%lu; image_limit=0x%llX.", base, image_size, dos.e_lfanew, static_cast<ULONGLONG>(sizeof(nth)), nth.FileHeader.SizeOfOptionalHeader, static_cast<ULONGLONG>(sizeof(HELPER_IMAGE_OPTIONAL_HEADER64)), nth.OptionalHeader.NumberOfRvaAndSizes, static_cast<ULONGLONG>(MKM_MAX_SIZE)); __leave; }
+            { st = MkmFail(STATUS_INVALID_IMAGE_FORMAT, failcode, MKM_FAIL_EXPORT_IMAGE_RANGE, failmessage, "Invalid loaded dependency image/NT/directory extent; module_base=%p; image_size=0x%lX; nt_offset=%ld; nt_bytes=%llu; optional_header_bytes=%u; required_optional_bytes=%llu; directory_count=%lu; image_limit=0x%llX.", base, image_size, dos.e_lfanew, static_cast<ULONGLONG>(sizeof(nth)), nth.FileHeader.SizeOfOptionalHeader, static_cast<ULONGLONG>(sizeof(HELPER_IMAGE_OPTIONAL_HEADER64)), nth.OptionalHeader.NumberOfRvaAndSizes, static_cast<ULONGLONG>(MKM_MAX_SIZE)); break; }
 
         export_rva = nth.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
         export_sz  = nth.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].Size;
-        if (!export_rva || !export_sz) { MkmSetFailcode(failcode, MKM_FAIL_EXPORT_DIRECTORY_MISSING, failmessage, "Loaded dependency has no export directory; module_base=%p; export_RVA=0x%lX; export_size=0x%lX; symbol=%.255s; ordinal=%u; result=STATUS_ENTRYPOINT_NOT_FOUND(0xC0000139).", base, export_rva, export_sz, func_name ? func_name : "<ordinal>", ordinal); __leave; } // st = STATUS_ENTRYPOINT_NOT_FOUND
+        if (!export_rva || !export_sz) { MkmSetFailcode(failcode, MKM_FAIL_EXPORT_DIRECTORY_MISSING, failmessage, "Loaded dependency has no export directory; module_base=%p; export_RVA=0x%lX; export_size=0x%lX; symbol=%.255s; ordinal=%u; result=STATUS_ENTRYPOINT_NOT_FOUND(0xC0000139).", base, export_rva, export_sz, func_name ? func_name : "<ordinal>", ordinal); break; } // st = STATUS_ENTRYPOINT_NOT_FOUND
         if (export_sz < sizeof(HELPER_IMAGE_EXPORT_DIRECTORY) ||
             !MkmRvaOk(export_rva, export_sz, image_size))
-            { st = MkmFail(STATUS_INVALID_IMAGE_FORMAT, failcode, MKM_FAIL_EXPORT_DIRECTORY_RANGE, failmessage, "Loaded dependency export directory extent is invalid; module_base=%p; export_RVA=0x%lX; export_size=0x%lX; minimum_directory_bytes=%llu; image_size=0x%lX.", base, export_rva, export_sz, static_cast<ULONGLONG>(sizeof(HELPER_IMAGE_EXPORT_DIRECTORY)), image_size); __leave; }
+            { st = MkmFail(STATUS_INVALID_IMAGE_FORMAT, failcode, MKM_FAIL_EXPORT_DIRECTORY_RANGE, failmessage, "Loaded dependency export directory extent is invalid; module_base=%p; export_RVA=0x%lX; export_size=0x%lX; minimum_directory_bytes=%llu; image_size=0x%lX.", base, export_rva, export_sz, static_cast<ULONGLONG>(sizeof(HELPER_IMAGE_EXPORT_DIRECTORY)), image_size); break; }
 
         PUCHAR ep = base + export_rva;
-        ProbeForRead(ep, sizeof(HELPER_IMAGE_EXPORT_DIRECTORY), sizeof(ULONG));
-        HELPER_IMAGE_EXPORT_DIRECTORY exp; RtlCopyMemory(&exp, ep, sizeof(exp));
+        HELPER_IMAGE_EXPORT_DIRECTORY exp = {};
+        st = MkmReadTarget(target, ep, &exp, sizeof(exp));
+        if (!NT_SUCCESS(st))
+            { st = MkmFail(st, failcode, MKM_FAIL_EXPORT_HEADER_EXCEPTION, failmessage, "MmCopyVirtualMemory failed reading loaded dependency export directory; module_base=%p; export_pointer=%p; bytes=%llu; status=0x%08lX.", base, ep, static_cast<ULONGLONG>(sizeof(exp)), static_cast<ULONG>(st)); break; }
 
         num_funcs = exp.NumberOfFunctions;
         num_names = exp.NumberOfNames;
@@ -1044,11 +1171,10 @@ inline NTSTATUS MkmResolveExport(
             (num_names &&
              (!MkmRvaOk(nm_rva, num_names * sizeof(ULONG), image_size) ||
               !MkmRvaOk(on_rva, num_names * sizeof(USHORT), image_size))))
-            { st = MkmFail(STATUS_INVALID_IMAGE_FORMAT, failcode, MKM_FAIL_EXPORT_ARRAY_RANGE, failmessage, "Loaded dependency export arrays exceed validated image/count limits; module_base=%p; NumberOfFunctions=%lu; NumberOfNames=%lu; max_count=%u; AddressOfFunctions=0x%lX; AddressOfNames=0x%lX; AddressOfNameOrdinals=0x%lX; image_size=0x%lX; ordinal_base=%lu.", base, num_funcs, num_names, MKM_MAX_EXPORTS, fn_rva, nm_rva, on_rva, image_size, ord_base); __leave; }
+            { st = MkmFail(STATUS_INVALID_IMAGE_FORMAT, failcode, MKM_FAIL_EXPORT_ARRAY_RANGE, failmessage, "Loaded dependency export arrays exceed validated image/count limits; module_base=%p; NumberOfFunctions=%lu; NumberOfNames=%lu; max_count=%u; AddressOfFunctions=0x%lX; AddressOfNames=0x%lX; AddressOfNameOrdinals=0x%lX; image_size=0x%lX; ordinal_base=%lu.", base, num_funcs, num_names, MKM_MAX_EXPORTS, fn_rva, nm_rva, on_rva, image_size, ord_base); break; }
 
         st = STATUS_SUCCESS;
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER) { st = MkmFail(GetExceptionCode(), failcode, MKM_FAIL_EXPORT_HEADER_EXCEPTION, failmessage, "Exception during loaded dependency DOS/NT/export header ProbeForRead or copy; module_base=%p; export_RVA=0x%lX; export_size=0x%lX; image_size=0x%lX; symbol=%.255s; ordinal=%u; depth=%lu.", base, export_rva, export_sz, image_size, func_name ? func_name : "<ordinal>", ordinal, depth); }
+    } while (0);
 
     if (st == STATUS_ENTRYPOINT_NOT_FOUND) return st;
     if (!NT_SUCCESS(st))                   return st;
@@ -1063,19 +1189,14 @@ inline NTSTATUS MkmResolveExport(
         return MkmFail(STATUS_INSUFFICIENT_RESOURCES, failcode, MKM_FAIL_EXPORT_ARRAY_ALLOC, failmessage, "ExAllocatePool2(PAGED, export arrays) returned NULL; functions=%lu; names=%lu; functions_bytes=%llu; names_bytes=%llu; ordinals_bytes=%llu; farr=%p; narr=%p; oarr=%p (released); tag=0x%08lX.", num_funcs, num_names, static_cast<ULONGLONG>(num_funcs) * sizeof(ULONG), static_cast<ULONGLONG>(num_names) * sizeof(ULONG), static_cast<ULONGLONG>(num_names) * sizeof(USHORT), farr, narr, oarr, static_cast<ULONG>(MKM_TAG_EXP));
     }
 
-    __try {
-        ProbeForRead(base + fn_rva, static_cast<SIZE_T>(num_funcs) * sizeof(ULONG), sizeof(ULONG));
-        RtlCopyMemory(farr, base + fn_rva, static_cast<SIZE_T>(num_funcs) * sizeof(ULONG));
-        if (num_names) {
-            ProbeForRead(base + nm_rva, static_cast<SIZE_T>(num_names) * sizeof(ULONG), sizeof(ULONG));
-            RtlCopyMemory(narr, base + nm_rva, static_cast<SIZE_T>(num_names) * sizeof(ULONG));
-            ProbeForRead(base + on_rva, static_cast<SIZE_T>(num_names) * sizeof(USHORT), sizeof(USHORT));
-            RtlCopyMemory(oarr, base + on_rva, static_cast<SIZE_T>(num_names) * sizeof(USHORT));
-        }
-        st = STATUS_SUCCESS;
+    st = MkmReadTarget(target, base + fn_rva, farr, static_cast<SIZE_T>(num_funcs) * sizeof(ULONG));
+    if (NT_SUCCESS(st) && num_names) {
+        st = MkmReadTarget(target, base + nm_rva, narr, static_cast<SIZE_T>(num_names) * sizeof(ULONG));
+        if (NT_SUCCESS(st))
+            st = MkmReadTarget(target, base + on_rva, oarr, static_cast<SIZE_T>(num_names) * sizeof(USHORT));
     }
-    __except (EXCEPTION_EXECUTE_HANDLER) {
-        st = MkmFail(GetExceptionCode(), failcode, MKM_FAIL_EXPORT_ARRAY_EXCEPTION, failmessage, "Exception during loaded dependency export array ProbeForRead/copy; module_base=%p; functions_RVA=0x%lX; functions_count=%lu; names_RVA=0x%lX; ordinals_RVA=0x%lX; names_count=%lu; image_size=0x%lX.", base, fn_rva, num_funcs, nm_rva, on_rva, num_names, image_size);
+    if (!NT_SUCCESS(st)) {
+        st = MkmFail(st, failcode, MKM_FAIL_EXPORT_ARRAY_EXCEPTION, failmessage, "MmCopyVirtualMemory failed reading loaded dependency export arrays; module_base=%p; functions_RVA=0x%lX; functions_count=%lu; names_RVA=0x%lX; ordinals_RVA=0x%lX; names_count=%lu; image_size=0x%lX; status=0x%08lX.", base, fn_rva, num_funcs, nm_rva, on_rva, num_names, image_size, static_cast<ULONG>(st));
         MkmFree(farr, MKM_TAG_EXP); MkmFree(narr, MKM_TAG_EXP); MkmFree(oarr, MKM_TAG_EXP);
         return st;
     }
@@ -1095,7 +1216,7 @@ inline NTSTATUS MkmResolveExport(
             if (!narr[i]) continue;
             CHAR ename[256] = {};
             ULONG name_failcode = 0;
-            st = MkmCopyExportString(base, narr[i], image_size, ename, sizeof(ename), &name_failcode);
+            st = MkmCopyExportString(target, base, narr[i], image_size, ename, sizeof(ename), &name_failcode);
             if (!NT_SUCCESS(st)) {
                 if (!first_name_failure) {
                     first_name_failure = name_failcode;
@@ -1138,7 +1259,7 @@ inline NTSTATUS MkmResolveExport(
     if (func_rva_out >= export_rva && func_rva_out < export_rva + export_sz)
     {
         CHAR fwd[256] = {};
-        st = MkmCopyExportString(base, func_rva_out, export_rva + export_sz,
+        st = MkmCopyExportString(target, base, func_rva_out, export_rva + export_sz,
             fwd, sizeof(fwd), failcode, failmessage);
         if (!NT_SUCCESS(st)) return st;
 
@@ -1177,7 +1298,7 @@ inline NTSTATUS MkmResolveExport(
 
 // ═══════════════════════════════════════════════════════════════════════
 //  ⑤-C  IAT 전체 해결 — local_img의 IAT 슬롯에 절대 VA를 기록
-//        대상 프로세스에 한 번만 attach하여 모든 임포트 처리
+//        대상 프로세스 메모리는 MmCopyVirtualMemory로만 읽음 (attach 없음)
 // ═══════════════════════════════════════════════════════════════════════
 
 inline NTSTATUS MkmResolveIAT(
@@ -1198,9 +1319,6 @@ inline NTSTATUS MkmResolveIAT(
     if (imp_sz < sizeof(MKM_IMPORT_DESC) || !MkmRvaOk(imp_rva, imp_sz, img_sz))
         return MkmFail(STATUS_INVALID_IMAGE_FORMAT, failcode, MKM_FAIL_IAT_DIRECTORY_RANGE, failmessage, "Import directory extent is invalid; import_RVA=0x%lX; import_size=0x%lX; image_size=0x%lX; descriptor_bytes=%llu.", imp_rva, imp_sz, img_sz, static_cast<ULONGLONG>(sizeof(MKM_IMPORT_DESC)));
     const ULONG headers_size = nth->OptionalHeader.SizeOfHeaders;
-
-    KAPC_STATE apc;
-    KeStackAttachProcess(target, &apc);   // 단 한 번 attach
 
     NTSTATUS st = STATUS_INVALID_IMAGE_FORMAT;
     for (ULONG offset = 0; offset <= imp_sz - sizeof(MKM_IMPORT_DESC);
@@ -1224,17 +1342,17 @@ inline NTSTATUS MkmResolveIAT(
         MkmStrCopy(resolved, dll_name, sizeof(resolved));
         if (MkmIsApiSet(dll_name)) {
             if (!MkmResolveApiSetAttached(target, dll_name, resolved, sizeof(resolved), failcode, failmessage)) {
-                DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                VENICE_LOG(DPFLTR_ERROR_LEVEL,
                     "[MKM] IAT: API set resolution failed: %s\n", dll_name);
                 st = STATUS_DLL_NOT_FOUND;
                 break;
             }
-            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_TRACE_LEVEL,
+            VENICE_LOG(DPFLTR_TRACE_LEVEL,
                 "[MKM] IAT: %s -> %s\n", dll_name, resolved);
         }
         PVOID mod_base = MkmFindModule(target, resolved, failcode, failmessage);
         if (!mod_base) {
-            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+            VENICE_LOG(DPFLTR_ERROR_LEVEL,
                 "[MKM] IAT: module not in LDR: %s (from %s)\n", resolved, dll_name);
             st = STATUS_DLL_NOT_FOUND;
             break;
@@ -1286,7 +1404,7 @@ inline NTSTATUS MkmResolveIAT(
             }
 
             if (!NT_SUCCESS(st)) {
-                DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                VENICE_LOG(DPFLTR_ERROR_LEVEL,
                     "[MKM] IAT: failed thunk[%lu] in %s — 0x%08lX\n",
                     ti, dll_name, static_cast<ULONG>(st));
                 goto iat_done;
@@ -1301,7 +1419,6 @@ inline NTSTATUS MkmResolveIAT(
 
 iat_done:
     if (st != STATUS_SUCCESS) MkmSetFailcode(failcode, MKM_FAIL_IAT_DESCRIPTOR_TERMINATOR, failmessage, "Import descriptor directory has no all-zero terminator inside its declared extent; import_RVA=0x%lX; import_size=0x%lX; image_size=0x%lX; returned=%s(0x%08lX).", imp_rva, imp_sz, img_sz, MkmStatusName(st), static_cast<ULONG>(st));
-    KeUnstackDetachProcess(&apc);
     return st;
 }
 
@@ -1415,14 +1532,16 @@ inline NTSTATUS MkmWriteRemote(
     _Inout_ ULONG* failcode, PCHAR failmessage = nullptr)
 {
     NTSTATUS   st  = STATUS_SUCCESS;
-    KAPC_STATE apc;
-    KeStackAttachProcess(target, &apc);
-    __try {
-        ProbeForWrite(reinterpret_cast<PVOID>(remote_base), img_sz, 1);
-        RtlCopyMemory(reinterpret_cast<PVOID>(remote_base), local_img, img_sz);
+    SIZE_T     copied = 0;
+    st = MmCopyVirtualMemory(PsGetCurrentProcess(), local_img, target,
+        reinterpret_cast<PVOID>(remote_base), img_sz, KernelMode, &copied);
+    if (!NT_SUCCESS(st) || copied != img_sz)
+    {
+        if (NT_SUCCESS(st)) st = STATUS_PARTIAL_COPY;
+        st = MkmFail(st, failcode, MKM_FAIL_REMOTE_WRITE_EXCEPTION, failmessage,
+            "MmCopyVirtualMemory failed while writing the remote image; target=%p; destination=0x%llX; source=%p; bytes=%lu; copied=%llu.",
+            target, remote_base, local_img, img_sz, static_cast<ULONGLONG>(copied));
     }
-    __except (EXCEPTION_EXECUTE_HANDLER) { st = MkmFail(GetExceptionCode(), failcode, MKM_FAIL_REMOTE_WRITE_EXCEPTION, failmessage, "Exception during ProbeForWrite(remote image) or RtlCopyMemory while attached; target=%p; destination=0x%llX; source=%p; bytes=%lu; probe_alignment=1.", target, remote_base, local_img, img_sz); }
-    KeUnstackDetachProcess(&apc);
     return st;
 }
 
@@ -1648,6 +1767,7 @@ inline NTSTATUS MkmProtectSections(
     _In_ ULONG                        headers_size,
     _In_ PHELPER_IMAGE_SECTION_HEADER sects,
     _In_ USHORT                       nsect,
+    _In_ UCHAR                        options,
     _Inout_ ULONG* failcode, PCHAR failmessage = nullptr)
 {
     PVOID image_va = reinterpret_cast<PVOID>(remote_base);
@@ -1674,7 +1794,7 @@ inline NTSTATUS MkmProtectSections(
 
         PVOID  va      = reinterpret_cast<PVOID>(remote_base + s.VirtualAddress);
         SIZE_T sz      = span;
-        ULONG  protect = MkmSectProt(s.Characteristics);
+        ULONG  protect = (options & MKM_OPTION_RWX_SECTIONS) ? PAGE_EXECUTE_READWRITE : MkmSectProt(s.Characteristics);
         ULONG  old_p   = 0;
 
         MkmCapturePreProtect(proc_h, remote_base + s.VirtualAddress, sz, &snapshot);
@@ -1740,16 +1860,23 @@ inline NTSTATUS MkmCallDllMain(
         MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!NT_SUCCESS(st)) return MkmFail(st, failcode, MKM_FAIL_DLL_MAIN_STUB_ALLOC, failmessage, "ZwAllocateVirtualMemory(DllMain stub) failed; proc_h=%p; requested_base=NULL; zero_bits=0; requested_size=%llu; allocation_type=0x%lX; protect=PAGE_READWRITE(0x4); output_base=%p; output_size=%llu; image_base=0x%llX; DllMain=0x%llX.", proc_h, static_cast<ULONGLONG>(sizeof(stub)), static_cast<ULONG>(MEM_RESERVE | MEM_COMMIT), stub_va, static_cast<ULONGLONG>(stub_sz), remote_base, dll_main_va);
 
-    KAPC_STATE apc;
-    KeStackAttachProcess(target, &apc);
     bool ok = false;
-    __try {
-        ProbeForWrite(stub_va, sizeof(stub), 1);
-        RtlCopyMemory(stub_va, stub, sizeof(stub));
-        ok = true;
+    {
+        SIZE_T stub_copied = 0;
+        st = MmCopyVirtualMemory(PsGetCurrentProcess(), stub, target, stub_va, sizeof(stub),
+            KernelMode, &stub_copied);
+        if (NT_SUCCESS(st) && stub_copied == sizeof(stub))
+        {
+            ok = true;
+        }
+        else
+        {
+            if (NT_SUCCESS(st)) st = STATUS_PARTIAL_COPY;
+            st = MkmFail(st, failcode, MKM_FAIL_DLL_MAIN_STUB_WRITE, failmessage,
+                "MmCopyVirtualMemory failed for DllMain stub; target=%p; proc_h=%p; stub_base=%p; bytes=%llu; image_base=0x%llX; DllMain=0x%llX.",
+                target, proc_h, stub_va, static_cast<ULONGLONG>(sizeof(stub)), remote_base, dll_main_va);
+        }
     }
-    __except (EXCEPTION_EXECUTE_HANDLER) { st = MkmFail(GetExceptionCode(), failcode, MKM_FAIL_DLL_MAIN_STUB_WRITE, failmessage, "Exception during ProbeForWrite/RtlCopyMemory for DllMain stub; target=%p; proc_h=%p; stub_base=%p; bytes=%llu; probe_alignment=1; image_base=0x%llX; DllMain=0x%llX.", target, proc_h, stub_va, static_cast<ULONGLONG>(sizeof(stub)), remote_base, dll_main_va); }
-    KeUnstackDetachProcess(&apc);
 
     if (!ok) {
         SIZE_T z = 0; ZwFreeVirtualMemory(proc_h, &stub_va, &z, MEM_RELEASE);
@@ -1882,6 +2009,7 @@ inline NTSTATUS MkmMapDll(
     _In_  ULONGLONG  target_pid,
     _In_  PCWSTR     image_path,
     _In_  BOOLEAN    only_mapping,
+    _In_  UCHAR      options,
     _Out_ ULONGLONG* out_base,
     _Out_ ULONGLONG* out_entry,
     _Out_ ULONG* failcode, PCHAR failmessage = nullptr)
@@ -1972,8 +2100,18 @@ inline NTSTATUS MkmMapDll(
         st = MkmWriteRemote(target, remote_base, local_img, img_sz, failcode, failmessage);
         if (!NT_SUCCESS(st)) break;
 
+        // P1-8: optional PE header wipe (erase MZ/PE headers before protections).
+        if (options & MKM_OPTION_WIPE_HEADERS) {
+            PUCHAR zero_headers = static_cast<PUCHAR>(MkmAlloc(headers_size, MKM_TAG_RAW));
+            if (!zero_headers) { st = MkmFail(STATUS_INSUFFICIENT_RESOURCES, failcode, MKM_FAIL_OPTION_WIPE_HEADERS, failmessage, "P1-8 header wipe allocation failed; bytes=%lu.", headers_size); break; }
+            RtlZeroMemory(zero_headers, headers_size);
+            st = MkmWriteRemote(target, remote_base, zero_headers, headers_size, failcode, failmessage);
+            MkmFree(zero_headers, MKM_TAG_RAW);
+            if (!NT_SUCCESS(st)) break;
+        }
+
         // ⑨  Apply the validated immutable section metadata.
-        st = MkmProtectSections(proc_h, remote_base, img_sz, headers_size, section_copy, nsect, failcode, failmessage);
+        st = MkmProtectSections(proc_h, remote_base, img_sz, headers_size, section_copy, nsect, options, failcode, failmessage);
         if (!NT_SUCCESS(st)) break;
 
         // ⑩  I-cache flush
@@ -1982,8 +2120,36 @@ inline NTSTATUS MkmMapDll(
 
         // ⑪  DllMain 호출 (매핑 전용 요청이 아니고 entry point가 있을 때만)
         if (entry_va && !only_mapping) {
-            st = MkmCallDllMain(owner, target, proc_h, remote_base, entry_va, &retain_remote, failcode, failmessage);
-            if (st != STATUS_SUCCESS) break;
+            if (options & MKM_OPTION_APC_DLLMAIN) {
+                // P1-9: queue a UserMode APC to an existing target thread instead of creating a new thread.
+                helper::process::THREAD_ENTRY_INFO threads[16] = {};
+                ULONG thread_count = 0;
+                const NTSTATUS en = helper::process::EnumerateThreads(
+                    reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(target_pid)), threads, 16, &thread_count);
+                HANDLE target_tid = (NT_SUCCESS(en) && thread_count > 0) ? threads[0].ThreadId : nullptr;
+                if (!target_tid) {
+                    st = MkmFail(STATUS_NOT_FOUND, failcode, MKM_FAIL_DLL_MAIN_ROUTINE, failmessage,
+                        "P1-9 APC DllMain: no target thread; pid=0x%llX; enumerate_status=%s(0x%08lX); thread_count=%lu.",
+                        target_pid, MkmStatusName(en), static_cast<ULONG>(en), thread_count);
+                    break;
+                }
+                const NTSTATUS apc_st = RegisterUserApc(
+                    reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(target_pid)),
+                    target_tid,
+                    reinterpret_cast<PVOID>(entry_va),
+                    reinterpret_cast<PVOID>(remote_base),
+                    reinterpret_cast<PVOID>(static_cast<ULONG_PTR>(1)),
+                    nullptr);
+                if (!NT_SUCCESS(apc_st)) {
+                    st = MkmFail(apc_st, failcode, MKM_FAIL_DLL_MAIN_ROUTINE, failmessage,
+                        "P1-9 APC DllMain: RegisterUserApc failed; pid=0x%llX; tid=%p; entry=0x%llX; status=%s(0x%08lX).",
+                        target_pid, target_tid, entry_va, MkmStatusName(apc_st), static_cast<ULONG>(apc_st));
+                    break;
+                }
+            } else {
+                st = MkmCallDllMain(owner, target, proc_h, remote_base, entry_va, &retain_remote, failcode, failmessage);
+                if (st != STATUS_SUCCESS) break;
+            }
         }
 
         *out_base  = remote_base;
@@ -2108,14 +2274,16 @@ inline NTSTATUS Request(_In_ PIRP irp, _Out_ ULONG_PTR* returned)
     if (request.OnlyMapping > TRUE)
         return MkmReplyFailure(buffer, request, returned, STATUS_INVALID_PARAMETER, MKM_FAIL_REQUEST_ONLY_MAPPING,
             "OnlyMapping must be FALSE (0) or TRUE (1); actual=0x%02X.", static_cast<unsigned int>(request.OnlyMapping));
-    ULONG reserved_nonzero = RTL_NUMBER_OF(request.Reserved);
-    for (ULONG i = 0; i < RTL_NUMBER_OF(request.Reserved); ++i) {
-        if (request.Reserved[i]) { reserved_nonzero = i; break; }
-    }
-    if (reserved_nonzero != RTL_NUMBER_OF(request.Reserved))
+    // P1-8: Reserved[0] carries option bits (MKM_OPTION_*); Reserved[1..2] must be zero.
+    const UCHAR options = request.Reserved[0];
+    if (options & ~static_cast<UCHAR>(MKM_OPTION_WIPE_HEADERS | MKM_OPTION_RWX_SECTIONS | MKM_OPTION_APC_DLLMAIN))
         return MkmReplyFailure(buffer, request, returned, STATUS_INVALID_PARAMETER, MKM_FAIL_REQUEST_RESERVED,
-            "Reserved request bytes must be zero; first_nonzero_index=%lu; actual=0x%02X.",
-            reserved_nonzero, static_cast<unsigned int>(request.Reserved[reserved_nonzero]));
+            "Reserved[0] option bits are invalid; options=0x%02X; known=0x%02X.",
+            static_cast<unsigned int>(options), static_cast<unsigned int>(MKM_OPTION_WIPE_HEADERS | MKM_OPTION_RWX_SECTIONS | MKM_OPTION_APC_DLLMAIN));
+    if (request.Reserved[1] || request.Reserved[2])
+        return MkmReplyFailure(buffer, request, returned, STATUS_INVALID_PARAMETER, MKM_FAIL_REQUEST_RESERVED,
+            "Reserved[1..2] must be zero; actual=0x%02X,0x%02X.",
+            static_cast<unsigned int>(request.Reserved[1]), static_cast<unsigned int>(request.Reserved[2]));
     if (!request.ProcessId || request.ProcessId > MAXULONG_PTR)
         return MkmReplyFailure(buffer, request, returned, STATUS_INVALID_PARAMETER, MKM_FAIL_REQUEST_PROCESS_ID,
             "Target ProcessId is zero or exceeds ULONG_PTR; actual=0x%llX; maximum=0x%llX.", request.ProcessId, static_cast<ULONGLONG>(MAXULONG_PTR));
@@ -2146,7 +2314,7 @@ inline NTSTATUS Request(_In_ PIRP irp, _Out_ ULONG_PTR* returned)
     // Packed fields are unaligned; helpers only receive naturally aligned output locals.
     ULONGLONG mapped_base = 0, entry_point = 0;
     ULONG failcode = MKM_FAIL_SUCCESS;
-    const NTSTATUS status = MkmMapDll(owner, request.ProcessId, request.ImagePath, request.OnlyMapping,
+    const NTSTATUS status = MkmMapDll(owner, request.ProcessId, request.ImagePath, request.OnlyMapping, request.Reserved[0],
         &mapped_base, &entry_point, &failcode, request.failmessage);
     return MkmReply(buffer, request, returned, status, failcode, mapped_base, entry_point, request.failmessage);
 }

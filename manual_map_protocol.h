@@ -10,6 +10,9 @@
 #define MKM_MAX_PATH 520u
 #define MKM_FAILMESSAGE_BYTES 1024u
 #define MKM_REQUEST_BYTES 2104u
+#define MKM_OPTION_WIPE_HEADERS 0x01u // P1-8: Reserved[0] option bit
+#define MKM_OPTION_RWX_SECTIONS 0x02u // P1-8: force all sections PAGE_EXECUTE_READWRITE
+#define MKM_OPTION_APC_DLLMAIN 0x04u // P1-9: run DllMain via UserMode APC on an existing thread
 
 // Stable, globally unique failure locations, starting at the IOCTL entry point.
 // These identify the first terminal failure, not the number of executed branches.
@@ -173,6 +176,7 @@ enum MKM_FAIL_CODE : ULONG
     MKM_FAIL_MAP_FINAL_STATUS = 137,
     // REQUEST extension; appended to preserve all existing failure locations.
     MKM_FAIL_REQUEST_ONLY_MAPPING = 138,
+    MKM_FAIL_OPTION_WIPE_HEADERS = 139,
 };
 
 #pragma pack(push, 1)

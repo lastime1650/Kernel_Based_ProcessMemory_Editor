@@ -4,8 +4,14 @@
 #include "remote_call.hpp"
 #include "driver_version.h"
 #include "MANUAL_KERNEL.hpp"
-#include "ob_callbacks.hpp"
 #include "APC.hpp"
+#include "auth.hpp"
+#include "naming.hpp"
+#include "physmem.hpp"
+#include "channel.hpp"
+#include "hv.hpp"
+#include "trace.hpp"
+#include "mouse.hpp"
 #include "helper/process_object_layouts.h"
 #include <stddef.h>
 
@@ -1360,6 +1366,12 @@ namespace helper
                 stack->Parameters.DeviceIoControl
                 .IoControlCode;
 
+            //
+            // P0-2: translate the randomized IOCTL code back to the
+            // original IOCTL_HELPER_* value used by the dispatch below.
+            //
+            ioctl_code = helper::naming::DecodeIoctl(ioctl_code);
+
 
             NTSTATUS status =
                 STATUS_INVALID_DEVICE_REQUEST;
@@ -1369,6 +1381,45 @@ namespace helper
                 0;
 
             helper::diagnostics::IncrementIoctlCount();
+
+            //
+            // ========================================================
+            // P0-1 Caller authentication gate
+            //
+            // Every request except IOCTL_HELPER_AUTH must come from the
+            // session-bound process (kernel-observed PID + ProcessStartKey).
+            // ========================================================
+            //
+            if (ioctl_code == IOCTL_HELPER_AUTH)
+            {
+                auto request = GetPacket<AUTH_REQUEST>(irp, stack);
+                if (request == nullptr)
+                {
+                    status = STATUS_BUFFER_TOO_SMALL;
+                }
+                else
+                {
+                    request->ResultStatus = helper::auth::HandleRequest(request);
+                    information = sizeof(*request);
+                    status = STATUS_SUCCESS;
+                }
+
+                irp->IoStatus.Status = status;
+                irp->IoStatus.Information = information;
+                IoCompleteRequest(irp, IO_NO_INCREMENT);
+                return status;
+            }
+
+            if (!helper::auth::IsAuthorizedCaller())
+            {
+                helper::auth::RecordDenied();
+                irp->IoStatus.Status = STATUS_ACCESS_DENIED;
+                irp->IoStatus.Information = 0;
+                IoCompleteRequest(irp, IO_NO_INCREMENT);
+                return STATUS_ACCESS_DENIED;
+            }
+            helper::auth::RecordAuthorized();
+
             if (ioctl_code == IOCTL_MANUAL_MAP) {
                 status = helper::manual_map::Request(irp, &information);
                 irp->IoStatus.Status = status;
@@ -3664,32 +3715,12 @@ namespace helper
                 }
             }
 
-            else if (ioctl_code == IOCTL_HELPER_QUERY_OB_CALLBACKS)
-            {
-                auto request = GetPacket<OB_CALLBACK_STATUS_REQUEST>(irp, stack);
-                if (!request) {
-                    status = STATUS_BUFFER_TOO_SMALL;
-                } else {
-                    status = helper::ob_callbacks::QueryDiagnostics(request);
-                    if (NT_SUCCESS(status)) information = sizeof(*request);
-                }
-            }
-
-            else if (ioctl_code == IOCTL_HELPER_REGISTER_OB_CALLBACKS ||
-                ioctl_code == IOCTL_HELPER_UNREGISTER_OB_CALLBACKS)
-            {
-                auto request = GetPacket<OB_CALLBACK_CONTROL_REQUEST>(irp, stack);
-                if (!request) {
-                    status = STATUS_BUFFER_TOO_SMALL;
-                } else {
-                    request->ResultStatus = ioctl_code == IOCTL_HELPER_REGISTER_OB_CALLBACKS ?
-                        helper::ob_callbacks::RequestRegistration(request) :
-                        helper::ob_callbacks::RequestUnregistration(request);
-                    information = sizeof(*request);
-                    status = STATUS_SUCCESS;
-                }
-            }
-
+            //
+            // ObRegisterCallbacks feature is DISCONNECTED (2026-12-29).
+            // The implementation remains in ob_callbacks.hpp / ob_callbacks_protocol.h
+            // but is intentionally not wired: no include, no init/shutdown, no dispatch.
+            // 0x827 / 0x828 / 0x829 now fall through to STATUS_INVALID_DEVICE_REQUEST.
+            //
             //
             // ========================================================
             // 0x81A: QueryProcessExtended
@@ -3985,6 +4016,208 @@ namespace helper
                 else
                 {
                     request->ResultStatus = ReadProcessObjectSnapshot(request);
+                    information = sizeof(*request);
+                    status = STATUS_SUCCESS;
+                }
+            }
+
+            //
+            // ========================================================
+            // P0-3 Debug log gate control (0x902)
+            // ========================================================
+            //
+            else if (ioctl_code == IOCTL_HELPER_LOG_CONTROL)
+            {
+                auto request = GetPacket<LOG_CONTROL_REQUEST>(irp, stack);
+                if (!request) status = STATUS_BUFFER_TOO_SMALL;
+                else
+                {
+                    request->ResultStatus = helper::log::HandleControl(request);
+                    information = sizeof(*request);
+                    status = STATUS_SUCCESS;
+                }
+            }
+
+            //
+            // ========================================================
+            // P0-4 APC pool statistics (0x903)
+            // ========================================================
+            //
+            else if (ioctl_code == IOCTL_HELPER_APC_STATS)
+            {
+                auto request = GetPacket<APC_STATS_REQUEST>(irp, stack);
+                if (!request) status = STATUS_BUFFER_TOO_SMALL;
+                else
+                {
+                    request->ResultStatus = QueryApcStats(request);
+                    information = sizeof(*request);
+                    status = STATUS_SUCCESS;
+                }
+            }
+
+            //
+            // ========================================================
+            // P1-7 Physical memory R/W + CR3 page-table walk (0x904-0x906)
+            // ========================================================
+            //
+            else if (ioctl_code == IOCTL_HELPER_PHYS_READ)
+            {
+                auto request = GetPacket<PHYS_READ_REQUEST>(irp, stack);
+                if (!request) status = STATUS_BUFFER_TOO_SMALL;
+                else
+                {
+                    request->ResultStatus = helper::physmem::HandleRead(request);
+                    information = sizeof(*request);
+                    status = STATUS_SUCCESS;
+                }
+            }
+            else if (ioctl_code == IOCTL_HELPER_PHYS_WRITE)
+            {
+                auto request = GetPacket<PHYS_WRITE_REQUEST>(irp, stack);
+                if (!request) status = STATUS_BUFFER_TOO_SMALL;
+                else
+                {
+                    request->ResultStatus = helper::physmem::HandleWrite(request);
+                    information = sizeof(*request);
+                    status = STATUS_SUCCESS;
+                }
+            }
+            else if (ioctl_code == IOCTL_HELPER_CR3_READ)
+            {
+                auto request = GetPacket<CR3_READ_REQUEST>(irp, stack);
+                if (!request) status = STATUS_BUFFER_TOO_SMALL;
+                else
+                {
+                    request->ResultStatus = helper::physmem::HandleCr3Read(request);
+                    information = sizeof(*request);
+                    status = STATUS_SUCCESS;
+                }
+            }
+
+            //
+            // ========================================================
+            // P1-10 APC completion tracking / drain wait (0x907)
+            // ========================================================
+            //
+            else if (ioctl_code == IOCTL_HELPER_APC_DRAIN)
+            {
+                auto request = GetPacket<APC_DRAIN_REQUEST>(irp, stack);
+                if (!request) status = STATUS_BUFFER_TOO_SMALL;
+                else
+                {
+                    request->ResultStatus = HandleApcDrain(request);
+                    information = sizeof(*request);
+                    status = STATUS_SUCCESS;
+                }
+            }
+
+            //
+            // ========================================================
+            // P2-11 Shared-memory command channel (0x908 / 0x909)
+            // ========================================================
+            //
+            else if (ioctl_code == IOCTL_HELPER_CHANNEL_REGISTER)
+            {
+                auto request = GetPacket<CHANNEL_REGISTER_REQUEST>(irp, stack);
+                if (!request) status = STATUS_BUFFER_TOO_SMALL;
+                else
+                {
+                    request->ResultStatus = helper::channel::HandleRegister(request);
+                    information = sizeof(*request);
+                    status = STATUS_SUCCESS;
+                }
+            }
+            else if (ioctl_code == IOCTL_HELPER_CHANNEL_STOP)
+            {
+                auto request = GetPacket<CHANNEL_STOP_REQUEST>(irp, stack);
+                if (!request) status = STATUS_BUFFER_TOO_SMALL;
+                else
+                {
+                    request->ResultStatus = helper::channel::HandleStop(request);
+                    information = sizeof(*request);
+                    status = STATUS_SUCCESS;
+                }
+            }
+
+            //
+            // ========================================================
+            // P2-12 Hypervisor probe / page-table remap (0x90A / 0x90B)
+            // ========================================================
+            //
+            else if (ioctl_code == IOCTL_HELPER_HV_PROBE)
+            {
+                auto request = GetPacket<HV_PROBE_REQUEST>(irp, stack);
+                if (!request) status = STATUS_BUFFER_TOO_SMALL;
+                else
+                {
+                    request->ResultStatus = helper::hv::HandleProbe(request);
+                    information = sizeof(*request);
+                    status = STATUS_SUCCESS;
+                }
+            }
+            else if (ioctl_code == IOCTL_HELPER_PTE_REMAP)
+            {
+                auto request = GetPacket<PTE_REMAP_REQUEST>(irp, stack);
+                if (!request) status = STATUS_BUFFER_TOO_SMALL;
+                else
+                {
+                    request->ResultStatus = helper::hv::HandlePteRemap(request);
+                    information = sizeof(*request);
+                    status = STATUS_SUCCESS;
+                }
+            }
+
+            //
+            // ========================================================
+            // P2-13 Driver load trace query / cleanup
+            // ========================================================
+            //
+            else if (ioctl_code == IOCTL_HELPER_TRACE_QUERY)
+            {
+                auto request = GetPacket<TRACE_QUERY_REQUEST>(irp, stack);
+                if (!request) status = STATUS_BUFFER_TOO_SMALL;
+                else
+                {
+                    request->ResultStatus = helper::trace::HandleQuery(request);
+                    information = sizeof(*request);
+                    status = STATUS_SUCCESS;
+                }
+            }
+            else if (ioctl_code == IOCTL_HELPER_TRACE_CLEAR)
+            {
+                auto request = GetPacket<TRACE_CLEAR_REQUEST>(irp, stack);
+                if (!request) status = STATUS_BUFFER_TOO_SMALL;
+                else
+                {
+                    request->ResultStatus = helper::trace::HandleClear(request);
+                    information = sizeof(*request);
+                    status = STATUS_SUCCESS;
+                }
+            }
+
+            //
+            // ========================================================
+            // P2-14 Kernel input emulation (MouClass service callback)
+            // ========================================================
+            //
+            else if (ioctl_code == IOCTL_HELPER_MOUSE_INJECT)
+            {
+                auto request = GetPacket<MOUSE_INJECT_REQUEST>(irp, stack);
+                if (!request) status = STATUS_BUFFER_TOO_SMALL;
+                else
+                {
+                    request->ResultStatus = helper::mouse::HandleInject(request);
+                    information = sizeof(*request);
+                    status = STATUS_SUCCESS;
+                }
+            }
+            else if (ioctl_code == IOCTL_HELPER_MOUSE_DIAG)
+            {
+                auto request = GetPacket<MOUSE_DIAG_REQUEST>(irp, stack);
+                if (!request) status = STATUS_BUFFER_TOO_SMALL;
+                else
+                {
+                    request->ResultStatus = helper::mouse::HandleDiag(request);
                     information = sizeof(*request);
                     status = STATUS_SUCCESS;
                 }

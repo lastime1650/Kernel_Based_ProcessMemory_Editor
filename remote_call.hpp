@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 #include "remote_call_protocol.h"
 
@@ -20,6 +20,7 @@ namespace helper
             ULONGLONG ThreadId;
             ULONGLONG FunctionAddress;
             ULONGLONG Parameter;
+            ULONGLONG StubAddress; // P0-5 trampoline page in the target (0 = none)
             ULONGLONG CreatedAtTime;
         };
         struct STATE
@@ -36,6 +37,45 @@ namespace helper
         }
         inline VOID Lock() { KeWaitForSingleObject(&State().Mutex, Executive, KernelMode, FALSE, nullptr); }
         inline VOID Unlock() { KeReleaseMutex(&State().Mutex, FALSE); }
+
+        // P0-5: free a trampoline page left behind by a call that did not complete.
+        inline VOID FreeRemoteStub(ULONGLONG process_id, ULONGLONG stub_address)
+        {
+            if (!stub_address || !process_id) return;
+            PEPROCESS process = nullptr;
+            if (!NT_SUCCESS(PsLookupProcessByProcessId(
+                    reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(process_id)), &process))) return;
+            HANDLE process_handle = nullptr;
+            if (NT_SUCCESS(ObOpenObjectByPointer(process, OBJ_KERNEL_HANDLE, nullptr,
+                    PROCESS_VM_OPERATION, *PsProcessType, KernelMode, &process_handle)))
+            {
+                PVOID base = reinterpret_cast<PVOID>(stub_address);
+                SIZE_T size = 0;
+                ZwFreeVirtualMemory(process_handle, &base, &size, MEM_RELEASE);
+                ZwClose(process_handle);
+            }
+            ObDereferenceObject(process);
+        }
+
+        // P0-5: mov rcx/rdx/r8/r9, imm64; mov rax, imm64; jmp rax
+        inline ULONG BuildTrampoline(ULONGLONG arg1, ULONGLONG arg2, ULONGLONG arg3,
+            ULONGLONG arg4, ULONGLONG function_address, UCHAR* out)
+        {
+            const UCHAR rex[5] = { 0x48, 0x48, 0x49, 0x49, 0x48 };
+            const UCHAR op[5] = { 0xB9, 0xBA, 0xB8, 0xB9, 0xB8 };
+            const ULONGLONG imm[5] = { arg1, arg2, arg3, arg4, function_address };
+            ULONG n = 0;
+            for (int r = 0; r < 5; r++)
+            {
+                out[n++] = rex[r];
+                out[n++] = op[r];
+                for (int i = 0; i < 8; i++)
+                    out[n++] = static_cast<UCHAR>((imm[r] >> (i * 8)) & 0xFF);
+            }
+            out[n++] = 0xFF;
+            out[n++] = 0xE0; // jmp rax
+            return n;
+        }
         inline VOID Initialize()
         {
             auto& state = State();
@@ -61,6 +101,7 @@ namespace helper
                 if (record.Owner == owner)
                 {
                     PETHREAD thread = record.Thread;
+                    FreeRemoteStub(record.ProcessId, record.StubAddress);
                     RtlZeroMemory(&record, sizeof(record));
                     if (thread) ObDereferenceObject(thread);
                 }
@@ -75,6 +116,7 @@ namespace helper
             for (auto& record : State().Records)
             {
                 PETHREAD thread = record.Thread;
+                FreeRemoteStub(record.ProcessId, record.StubAddress);
                 RtlZeroMemory(&record, sizeof(record));
                 if (thread) ObDereferenceObject(thread);
             }
@@ -131,6 +173,7 @@ namespace helper
             HANDLE thread_handle = nullptr;
             PETHREAD thread = nullptr;
             bool locked = false;
+            PVOID stub_base = nullptr;
             do
             {
                 if (process == PsInitialSystemProcess || PsGetProcessWow64Process(process))
@@ -152,6 +195,24 @@ namespace helper
                 if (memory.State != MEM_COMMIT || (memory.Protect & (PAGE_GUARD | PAGE_NOACCESS)) ||
                     !(memory.Protect & executable))
                 { status = STATUS_ACCESS_VIOLATION; break; }
+                // P0-5: 4-argument trampoline (RCX/RDX/R8/R9) in the target.
+                UCHAR stub[64] = {};
+                const ULONG stub_length = BuildTrampoline(request->Parameter, request->Argument2,
+                    request->Argument3, request->Argument4, request->FunctionAddress, stub);
+                SIZE_T stub_region = 0x1000;
+                status = ZwAllocateVirtualMemory(process_handle, &stub_base, 0, &stub_region,
+                    MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+                if (!NT_SUCCESS(status)) break;
+                {
+                    SIZE_T stub_copied = 0;
+                    status = MmCopyVirtualMemory(PsGetCurrentProcess(), stub, process, stub_base,
+                        stub_length, KernelMode, &stub_copied);
+                    if (!NT_SUCCESS(status) || stub_copied != stub_length)
+                    {
+                        if (NT_SUCCESS(status)) status = STATUS_PARTIAL_COPY;
+                        break;
+                    }
+                }
                 Lock(); locked = true;
                 if (IsClosed(owner)) { status = STATUS_DELETE_PENDING; break; }
                 RECORD* slot = nullptr;
@@ -172,8 +233,8 @@ namespace helper
                 // kernel handle (OBJ_KERNEL_HANDLE), unlike its ntdll counterpart.
                 // No process attachment or PreviousMode modification is used.
                 status = State().CreateThread(process_handle, nullptr, FALSE, 0, 0, 0,
-                    reinterpret_cast<PUSER_THREAD_START_ROUTINE>(request->FunctionAddress),
-                    reinterpret_cast<PVOID>(request->Parameter), &thread_handle, &client_id);
+                    reinterpret_cast<PUSER_THREAD_START_ROUTINE>(stub_base),
+                    nullptr, &thread_handle, &client_id);
                 if (!NT_SUCCESS(status)) break;
                 request->ThreadCreated = 1;
                 request->ThreadId = reinterpret_cast<ULONG_PTR>(client_id.UniqueThread);
@@ -189,6 +250,7 @@ namespace helper
                 slot->ThreadId = request->ThreadId;
                 slot->FunctionAddress = request->FunctionAddress;
                 slot->Parameter = request->Parameter;
+                slot->StubAddress = reinterpret_cast<ULONGLONG>(stub_base);
                 LARGE_INTEGER now;
                 KeQuerySystemTime(&now);
                 slot->CreatedAtTime = now.QuadPart;
@@ -198,9 +260,24 @@ namespace helper
                 Observe(thread, request->WaitMilliseconds, &request->Completed,
                     &request->WaitStatus, &request->ExitStatus, &request->QueryStatus);
                 ObDereferenceObject(thread);
+                if (request->Completed)
+                {
+                    SIZE_T zero = 0;
+                    ZwFreeVirtualMemory(process_handle, &stub_base, &zero, MEM_RELEASE);
+                    Lock();
+                    if (slot->Owner == owner && slot->CallId == call_id) slot->StubAddress = 0;
+                    Unlock();
+                    stub_base = nullptr;
+                }
                 status = STATUS_SUCCESS;
             } while (false);
             if (locked) Unlock();
+            if (stub_base && !request->ThreadCreated)
+            {
+                SIZE_T zero = 0;
+                ZwFreeVirtualMemory(process_handle, &stub_base, &zero, MEM_RELEASE);
+                stub_base = nullptr;
+            }
             if (thread_handle) ZwClose(thread_handle);
             if (process_handle) ZwClose(process_handle);
             ObDereferenceObject(process);
@@ -264,6 +341,7 @@ namespace helper
                 if (record.Owner == owner && record.CallId == request->CallId)
                 {
                     thread = record.Thread;
+                    FreeRemoteStub(record.ProcessId, record.StubAddress);
                     RtlZeroMemory(&record, sizeof(record));
                     break;
                 }

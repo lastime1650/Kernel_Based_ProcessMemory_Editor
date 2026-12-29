@@ -1,7 +1,8 @@
-#pragma once
+﻿#pragma once
 
 #include <ntifs.h>
 #include "utils.hpp"
+#include "log.hpp"
 
 namespace helper
 {
@@ -324,172 +325,109 @@ namespace helper
                 // ---------------------------------------------------------
                 //
 
-                KAPC_STATE apc_state = {};
-
                 BOOLEAN success = FALSE;
 
-                KeStackAttachProcess(
-                    process,
-                    &apc_state
-                );
+                //
+                // This driver is manually mapped and its exception directory
+                // is not registered, so __try/__except cannot catch faults
+                // from ProbeForRead/ProbeForWrite/RtlCopyMemory on user
+                // addresses. MmCopyVirtualMemory performs the copy inside
+                // ntoskrnl and reports failures as a status.
+                //
 
-                __try
-                {
-                    //
-                    // -----------------------------------------------------
-                    // Validate source data when source belongs to
-                    // UserMode address range.
-                    //
-                    // IMPORTANT:
-                    //
-                    // User VA must belong to THIS target process,
-                    // because we're currently attached to this process.
-                    // -----------------------------------------------------
-                    //
+                PEPROCESS data_source_process =
+                    (reinterpret_cast<ULONG_PTR>(data) <=
+                     reinterpret_cast<ULONG_PTR>(MmHighestUserAddress))
+                    ? process
+                    : PsGetCurrentProcess();
 
-                    if (
-                        reinterpret_cast<ULONG_PTR>(data) <=
-                        reinterpret_cast<ULONG_PTR>(MmHighestUserAddress)
-                        )
-                    {
-                        ProbeForRead(
-                            data,
-                            copy_size,
-                            sizeof(UCHAR)
-                        );
-                    }
+                SIZE_T copied = 0;
 
-
-                    //
-                    // Validate newly allocated UserMode destination.
-                    //
-                    ProbeForWrite(
+                NTSTATUS copy_status =
+                    MmCopyVirtualMemory(
+                        data_source_process,
+                        data,
+                        process,
                         user_data_address,
                         copy_size,
-                        sizeof(UCHAR)
+                        KernelMode,
+                        &copied
                     );
 
-
-                    //
-                    // -----------------------------------------------------
-                    // Copy:
-                    //
-                    // Kernel VA -> Target User VA
-                    //
-                    // or
-                    //
-                    // Target User VA -> Target User VA
-                    // -----------------------------------------------------
-                    //
-
-                    RtlCopyMemory(
-                        user_data_address,
-                        data,
-                        copy_size
-                    );
-
-
-                    //
-                    // -----------------------------------------------------
-                    // Write newly created node.
-                    // -----------------------------------------------------
-                    //
-
-                    ProbeForWrite(
-                        user_node_address,
-                        sizeof(LINKED_LIST_NODE),
-                        __alignof(LINKED_LIST_NODE)
-                    );
-
-                    RtlCopyMemory(
-                        user_node_address,
-                        &new_node,
-                        sizeof(LINKED_LIST_NODE)
-                    );
-
-
-                    //
-                    // -----------------------------------------------------
-                    // If latest_node_address exists:
-                    //
-                    // ExistingLastNode.Next = NewNode
-                    // -----------------------------------------------------
-                    //
-
-                    if (latest_node_address != nullptr)
-                    {
-                        LINKED_LIST_NODE previous_node = {};
-
-
-                        //
-                        // Read existing latest node.
-                        //
-                        ProbeForRead(
-                            latest_node_address,
-                            sizeof(LINKED_LIST_NODE),
-                            __alignof(LINKED_LIST_NODE)
-                        );
-
-                        RtlCopyMemory(
-                            &previous_node,
-                            latest_node_address,
-                            sizeof(LINKED_LIST_NODE)
-                        );
-
-
-                        //
-                        // Validate that the supplied address actually
-                        // points to one of our linked-list nodes.
-                        //
-                        if (
-                            previous_node.Signature !=
-                            LINKED_LIST_SIGNATURE
-                            )
-                        {
-                            __leave;
-                        }
-
-
-                        //
-                        // latest_node_address must actually represent
-                        // the last node.
-                        //
-                        if (previous_node.Next != nullptr)
-                            __leave;
-
-
-                        //
-                        // Connect previous node -> new node.
-                        //
-                        previous_node.Next =
-                            user_node_address;
-
-
-                        ProbeForWrite(
-                            latest_node_address,
-                            sizeof(LINKED_LIST_NODE),
-                            __alignof(LINKED_LIST_NODE)
-                        );
-
-                        RtlCopyMemory(
-                            latest_node_address,
-                            &previous_node,
-                            sizeof(LINKED_LIST_NODE)
-                        );
-                    }
-
-
-                    success = TRUE;
-                }
-                __except (EXCEPTION_EXECUTE_HANDLER)
+                if (NT_SUCCESS(copy_status) && copied == copy_size)
                 {
-                    success = FALSE;
+                    copied = 0;
+
+                    copy_status =
+                        MmCopyVirtualMemory(
+                            PsGetCurrentProcess(),
+                            &new_node,
+                            process,
+                            user_node_address,
+                            sizeof(LINKED_LIST_NODE),
+                            KernelMode,
+                            &copied
+                        );
+
+                    if (NT_SUCCESS(copy_status) && copied == sizeof(LINKED_LIST_NODE))
+                    {
+                        success = TRUE;
+
+                        //
+                        // If latest_node_address exists:
+                        // ExistingLastNode.Next = NewNode
+                        //
+
+                        if (latest_node_address != nullptr)
+                        {
+                            LINKED_LIST_NODE previous_node = {};
+
+                            copied = 0;
+
+                            copy_status =
+                                MmCopyVirtualMemory(
+                                    process,
+                                    latest_node_address,
+                                    PsGetCurrentProcess(),
+                                    &previous_node,
+                                    sizeof(LINKED_LIST_NODE),
+                                    KernelMode,
+                                    &copied
+                                );
+
+                            if (NT_SUCCESS(copy_status) &&
+                                copied == sizeof(LINKED_LIST_NODE) &&
+                                previous_node.Signature == LINKED_LIST_SIGNATURE &&
+                                previous_node.Next == nullptr)
+                            {
+                                previous_node.Next = user_node_address;
+
+                                copied = 0;
+
+                                copy_status =
+                                    MmCopyVirtualMemory(
+                                        PsGetCurrentProcess(),
+                                        &previous_node,
+                                        process,
+                                        latest_node_address,
+                                        sizeof(LINKED_LIST_NODE),
+                                        KernelMode,
+                                        &copied
+                                    );
+
+                                if (!NT_SUCCESS(copy_status) ||
+                                    copied != sizeof(LINKED_LIST_NODE))
+                                {
+                                    success = FALSE;
+                                }
+                            }
+                            else
+                            {
+                                success = FALSE;
+                            }
+                        }
+                    }
                 }
-
-
-                KeUnstackDetachProcess(
-                    &apc_state
-                );
 
 
                 //
@@ -593,47 +531,32 @@ namespace helper
 
                     BOOLEAN read_success = FALSE;
 
-                    KAPC_STATE apc_state = {};
-
-
                     //
-                    // -----------------------------------------------------
-                    // Attach only long enough to copy node metadata
-                    // into kernel stack memory.
-                    // -----------------------------------------------------
+                    // Copy the node metadata into kernel stack memory with
+                    // MmCopyVirtualMemory (no attach, no SEH dependency).
                     //
 
-                    KeStackAttachProcess(
-                        process,
-                        &apc_state
-                    );
+                    SIZE_T copied = 0;
 
-                    __try
-                    {
-                        ProbeForRead(
+                    NTSTATUS copy_status =
+                        MmCopyVirtualMemory(
+                            process,
                             current_node_address,
-                            sizeof(LINKED_LIST_NODE),
-                            __alignof(LINKED_LIST_NODE)
-                        );
-
-                        RtlCopyMemory(
+                            PsGetCurrentProcess(),
                             &current_node,
-                            current_node_address,
-                            sizeof(LINKED_LIST_NODE)
+                            sizeof(LINKED_LIST_NODE),
+                            KernelMode,
+                            &copied
                         );
 
+                    if (NT_SUCCESS(copy_status) && copied == sizeof(LINKED_LIST_NODE))
+                    {
                         read_success = TRUE;
                     }
-                    __except (EXCEPTION_EXECUTE_HANDLER)
+                    else
                     {
-                        status = GetExceptionCode();
-                        read_success = FALSE;
+                        status = NT_SUCCESS(copy_status) ? STATUS_PARTIAL_COPY : copy_status;
                     }
-
-
-                    KeUnstackDetachProcess(
-                        &apc_state
-                    );
 
 
                     if (!read_success)
@@ -1483,12 +1406,18 @@ namespace helper
                 return status;
             }
 
+            // Kernel-buffer replacement for the former MDL mapping. The mapped
+            // driver has no exception directory registered, so MmProbeAndLockPages
+            // inside __try could not catch a fault (0x1E). All user copies go
+            // through MmCopyVirtualMemory instead.
             struct LOCKED_USER_BUFFER
             {
-                PVOID Address;
-                PMDL Mdl;
-                PVOID Mapping;
+                PVOID Address;      // user VA in Owner
+                PEPROCESS Owner;    // process that owns Address
+                PVOID Mapping;      // kernel buffer holding the copy
+                ULONG Size;
                 BOOLEAN Locked;
+                BOOLEAN Dirty;      // copy Mapping back to Address on UnlockUser
             };
             inline NTSTATUS AllocateUser(HANDLE process, SIZE_T size, PVOID* address)
             {
@@ -1502,32 +1431,50 @@ namespace helper
                 PVOID allocation = address;
                 NTSTATUS status = ZwFreeVirtualMemory(process, &address, &zero, MEM_RELEASE);
                 if (!NT_SUCCESS(status))
-                    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                    VENICE_LOG(DPFLTR_ERROR_LEVEL,
                         "[HWBP] VM release handle=%p address=%p status=0x%08lX\n",
                         process, allocation, static_cast<ULONG>(status));
                 return status;
             }
-            // Caller is attached to the address owner's process. SEH covers user probes.
-            inline NTSTATUS LockUser(LOCKED_USER_BUFFER& b, ULONG bytes)
+            // Copies the user buffer into a kernel pool buffer with
+            // MmCopyVirtualMemory (no MDL probe, no __try dependency).
+            inline NTSTATUS LockUser(LOCKED_USER_BUFFER& b, ULONG bytes, PEPROCESS owner = nullptr)
             {
-                b.Mdl = IoAllocateMdl(b.Address, bytes, FALSE, FALSE, nullptr);
-                if (!b.Mdl) return STATUS_INSUFFICIENT_RESOURCES;
-                NTSTATUS status = STATUS_SUCCESS;
-                __try
+                if (!b.Address || !bytes) return STATUS_INVALID_PARAMETER;
+                if (!owner) owner = PsGetCurrentProcess();
+                PVOID kernel = ExAllocatePool2(POOL_FLAG_NON_PAGED, bytes, PoolTag);
+                if (!kernel) return STATUS_INSUFFICIENT_RESOURCES;
+                RtlZeroMemory(kernel, bytes);
+                SIZE_T copied = 0;
+                NTSTATUS status = MmCopyVirtualMemory(owner, b.Address, PsGetCurrentProcess(),
+                    kernel, bytes, KernelMode, &copied);
+                if (!NT_SUCCESS(status) || copied != bytes)
                 {
-                    MmProbeAndLockPages(b.Mdl, UserMode, IoModifyAccess);
-                    b.Locked = TRUE;
-                    b.Mapping = MmGetSystemAddressForMdlSafe(b.Mdl, NormalPagePriority | MdlMappingNoExecute);
-                    if (!b.Mapping) status = STATUS_INSUFFICIENT_RESOURCES;
+                    ExFreePoolWithTag(kernel, PoolTag);
+                    return NT_SUCCESS(status) ? STATUS_PARTIAL_COPY : status;
                 }
-                __except (EXCEPTION_EXECUTE_HANDLER) { status = GetExceptionCode(); }
-                return status;
+                b.Owner = owner;
+                b.Mapping = kernel;
+                b.Size = bytes;
+                b.Locked = TRUE;
+                b.Dirty = FALSE;
+                return STATUS_SUCCESS;
             }
-            inline VOID UnlockUser(LOCKED_USER_BUFFER& b)
+            // Copies the kernel buffer back to the user address when it was
+            // modified (Dirty), then frees it.
+            inline NTSTATUS UnlockUser(LOCKED_USER_BUFFER& b)
             {
-                if (b.Locked) MmUnlockPages(b.Mdl); // Also releases the system mapping.
-                if (b.Mdl) IoFreeMdl(b.Mdl);
-                b.Mdl = nullptr; b.Mapping = nullptr; b.Locked = FALSE;
+                NTSTATUS status = STATUS_SUCCESS;
+                if (b.Locked && b.Mapping && b.Owner && b.Address && b.Dirty)
+                {
+                    SIZE_T copied = 0;
+                    status = MmCopyVirtualMemory(PsGetCurrentProcess(), b.Mapping, b.Owner,
+                        b.Address, b.Size, KernelMode, &copied);
+                    if (NT_SUCCESS(status) && copied != b.Size) status = STATUS_PARTIAL_COPY;
+                }
+                if (b.Mapping) ExFreePoolWithTag(b.Mapping, PoolTag);
+                b.Owner = nullptr; b.Mapping = nullptr; b.Size = 0; b.Locked = FALSE; b.Dirty = FALSE;
+                return status;
             }
 
             struct TRANSACTION
@@ -1576,10 +1523,17 @@ namespace helper
             {
                 KeStackAttachProcess(t.Target, &t.ApcState);
                 t.Attached = TRUE;
-                NTSTATUS status = LockUser(t.UserContext, sizeof(CONTEXT));
+                NTSTATUS status = LockUser(t.UserContext, sizeof(CONTEXT), t.Target);
                 if (!NT_SUCCESS(status)) return status;
-                __try { RtlZeroMemory(t.UserContext.Address, sizeof(CONTEXT)); }
-                __except (EXCEPTION_EXECUTE_HANDLER) { return GetExceptionCode(); }
+                // The mapped driver has no exception directory, so the user
+                // buffer is zeroed with MmCopyVirtualMemory instead of a
+                // direct RtlZeroMemory inside __try.
+                CONTEXT zero_context = {};
+                SIZE_T copied = 0;
+                status = MmCopyVirtualMemory(t.Target, &zero_context, t.Target,
+                    t.UserContext.Address, sizeof(CONTEXT), KernelMode, &copied);
+                if (!NT_SUCCESS(status) || copied != sizeof(CONTEXT))
+                    return NT_SUCCESS(status) ? STATUS_UNSUCCESSFUL : status;
                 status = PsSuspendProcess(t.Target); // The ONLY suspend call per transaction.
                 if (NT_SUCCESS(status)) t.Suspended = TRUE;
                 return status;
@@ -1588,21 +1542,33 @@ namespace helper
             {
                 if (!t.Attached || !t.Suspended || !item.ThreadObject) return STATUS_INVALID_DEVICE_STATE;
                 NTSTATUS status = STATUS_SUCCESS;
-                __try
+                auto user = static_cast<PCONTEXT>(t.UserContext.Address);
+                CONTEXT initial = {};
+                initial.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+                SIZE_T copied = 0;
+                status = MmCopyVirtualMemory(t.Target, &initial, t.Target, user, sizeof(CONTEXT),
+                    KernelMode, &copied);
+                if (!NT_SUCCESS(status) || copied != sizeof(CONTEXT))
+                    return NT_SUCCESS(status) ? STATUS_UNSUCCESSFUL : status;
+                status = PsGetContextThread(item.ThreadObject, user, UserMode);
+                if (NT_SUCCESS(status))
                 {
-                    auto user = static_cast<PCONTEXT>(t.UserContext.Address);
-                    RtlZeroMemory(user, sizeof(CONTEXT));
-                    user->ContextFlags = CONTEXT_DEBUG_REGISTERS;
-                    status = PsGetContextThread(item.ThreadObject, user, UserMode);
-                    if (NT_SUCCESS(status))
+                    CONTEXT captured = {};
+                    copied = 0;
+                    status = MmCopyVirtualMemory(t.Target, user, t.Target, &captured, sizeof(CONTEXT),
+                        KernelMode, &copied);
+                    if (NT_SUCCESS(status) && copied == sizeof(CONTEXT))
                     {
-                        RtlCopyMemory(&item.OriginalContext, user, sizeof(CONTEXT));
+                        item.OriginalContext = captured;
                         item.OriginalContext.ContextFlags = CONTEXT_DEBUG_REGISTERS;
                         item.NewContext = item.OriginalContext;
                         item.ContextCaptured = TRUE;
                     }
+                    else if (NT_SUCCESS(status))
+                    {
+                        status = STATUS_UNSUCCESSFUL;
+                    }
                 }
-                __except (EXCEPTION_EXECUTE_HANDLER) { status = GetExceptionCode(); }
                 return status;
             }
             inline NTSTATUS WriteDebugContextUserMode(TRANSACTION& t, THREAD_SNAPSHOT_ITEM& item,
@@ -1610,14 +1576,15 @@ namespace helper
             {
                 if (!t.Attached || !t.Suspended || !item.ContextCaptured) return STATUS_INVALID_DEVICE_STATE;
                 NTSTATUS status = STATUS_SUCCESS;
-                __try
-                {
-                    auto user = static_cast<PCONTEXT>(t.UserContext.Address);
-                    RtlCopyMemory(user, &context, sizeof(CONTEXT));
-                    user->ContextFlags = CONTEXT_DEBUG_REGISTERS;
-                    status = PsSetContextThread(item.ThreadObject, user, UserMode);
-                }
-                __except (EXCEPTION_EXECUTE_HANDLER) { status = GetExceptionCode(); }
+                auto user = static_cast<PCONTEXT>(t.UserContext.Address);
+                CONTEXT to_write = context;
+                to_write.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+                SIZE_T copied = 0;
+                status = MmCopyVirtualMemory(t.Target, &to_write, t.Target, user, sizeof(CONTEXT),
+                    KernelMode, &copied);
+                if (!NT_SUCCESS(status) || copied != sizeof(CONTEXT))
+                    return NT_SUCCESS(status) ? STATUS_UNSUCCESSFUL : status;
+                status = PsSetContextThread(item.ThreadObject, user, UserMode);
                 return status;
             }
             inline NTSTATUS CaptureSelected(TRANSACTION& t)
@@ -1666,11 +1633,11 @@ namespace helper
                     if (!NT_SUCCESS(t.ResumeStatus)) status = t.ResumeStatus;
                 }
                 if (t.Attached) { KeUnstackDetachProcess(&t.ApcState); t.Attached = FALSE; }
-                UnlockUser(t.UserContext);
+                RecordFailure(status, UnlockUser(t.UserContext));
                 RecordFailure(status, ReleaseUser(t.TargetHandle, t.UserContext.Address));
                 t.UserContext.Address = nullptr;
                 if (!NT_SUCCESS(t.RollbackStatus) || !NT_SUCCESS(t.ResumeStatus))
-                    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                    VENICE_LOG(DPFLTR_ERROR_LEVEL,
                         "[HWBP] PID=%p rollback=0x%08lX resume=0x%08lX\n",
                         PsGetProcessId(t.Target), static_cast<ULONG>(t.RollbackStatus),
                         static_cast<ULONG>(t.ResumeStatus));
@@ -1737,14 +1704,8 @@ namespace helper
                     if (!NT_SUCCESS(status)) return status;
                     status = AllocateUser(t.RequestHandle, dataSize, &slot.Data.Address);
                     if (!NT_SUCCESS(status)) return status;
-                    KAPC_STATE state = {};
-                    KeStackAttachProcess(t.Request, &state);
-                    __try
-                    {
-                        status = LockUser(slot.Node, sizeof(helper::linkedlist::LINKED_LIST_NODE));
-                        if (NT_SUCCESS(status)) status = LockUser(slot.Data, dataSize);
-                    }
-                    __finally { KeUnstackDetachProcess(&state); }
+                    status = LockUser(slot.Node, sizeof(helper::linkedlist::LINKED_LIST_NODE), t.Request);
+                    if (NT_SUCCESS(status)) status = LockUser(slot.Data, dataSize, t.Request);
                     if (!NT_SUCCESS(status)) return status;
                     RtlZeroMemory(slot.Data.Mapping, dataSize);
                     auto node = static_cast<helper::linkedlist::PLINKED_LIST_NODE>(slot.Node.Mapping);
@@ -1752,6 +1713,8 @@ namespace helper
                     node->Signature = helper::linkedlist::LINKED_LIST_SIGNATURE;
                     node->Data = slot.Data.Address;
                     node->DataSize = dataSize;
+                    slot.Data.Dirty = TRUE;
+                    slot.Node.Dirty = TRUE;
                 }
                 return STATUS_SUCCESS;
             }
@@ -1771,14 +1734,15 @@ namespace helper
                     node->Next = nullptr;
                     if (previousMapping) previousMapping->Next = slot.Node.Address;
                     else *output = slot.Node.Address;
+                    slot.Node.Dirty = TRUE;
                     previousMapping = node;
                     previousAddress = slot.Node.Address;
                 }
                 for (ULONG i = 0; i < t.Count; ++i)
                 {
                     auto& slot = slots[i];
-                    UnlockUser(slot.Data);
-                    UnlockUser(slot.Node);
+                    RecordFailure(status, UnlockUser(slot.Data));
+                    RecordFailure(status, UnlockUser(slot.Node));
                     if (!slot.Keep)
                     {
                         RecordFailure(status, ReleaseUser(t.RequestHandle, slot.Data.Address));
@@ -1815,29 +1779,28 @@ namespace helper
                     e.NodeAddress = current;
                     e.ItemIndex = MAXULONG;
                     NTSTATUS status = STATUS_SUCCESS;
-                    KAPC_STATE state = {};
-                    KeStackAttachProcess(request, &state);
-                    __try
+                    SIZE_T copied = 0;
+                    status = MmCopyVirtualMemory(request, current, PsGetCurrentProcess(), &e.Node,
+                        sizeof(e.Node), KernelMode, &copied);
+                    if (!NT_SUCCESS(status) || copied != sizeof(e.Node))
+                        return NT_SUCCESS(status) ? STATUS_PARTIAL_COPY : status;
+                    if (e.Node.Signature != helper::linkedlist::LINKED_LIST_SIGNATURE ||
+                        e.Node.Previous != previous || !UserRange(e.Node.Data, static_cast<SIZE_T>(e.Node.DataSize)) ||
+                        (e.Node.DataSize != sizeof(HARDWARE_BREAKPOINT_THREAD_INFORMATION) &&
+                            e.Node.DataSize != sizeof(HARDWARE_BREAKPOINT_QUERY_INFORMATION)))
+                        status = STATUS_DATA_ERROR;
+                    if (NT_SUCCESS(status) && removal)
                     {
-                        ProbeForRead(current, sizeof(e.Node), __alignof(helper::linkedlist::LINKED_LIST_NODE));
-                        RtlCopyMemory(&e.Node, current, sizeof(e.Node));
-                        if (e.Node.Signature != helper::linkedlist::LINKED_LIST_SIGNATURE ||
-                            e.Node.Previous != previous || !UserRange(e.Node.Data, static_cast<SIZE_T>(e.Node.DataSize)) ||
-                            (e.Node.DataSize != sizeof(HARDWARE_BREAKPOINT_THREAD_INFORMATION) &&
-                                e.Node.DataSize != sizeof(HARDWARE_BREAKPOINT_QUERY_INFORMATION)))
-                            status = STATUS_DATA_ERROR;
-                        if (NT_SUCCESS(status) && removal)
+                        if (e.Node.DataSize != sizeof(e.Information)) status = STATUS_DATA_ERROR;
+                        else
                         {
-                            if (e.Node.DataSize != sizeof(e.Information)) status = STATUS_DATA_ERROR;
-                            else
-                            {
-                                ProbeForRead(e.Node.Data, sizeof(e.Information), __alignof(HARDWARE_BREAKPOINT_THREAD_INFORMATION));
-                                RtlCopyMemory(&e.Information, e.Node.Data, sizeof(e.Information));
-                            }
+                            copied = 0;
+                            status = MmCopyVirtualMemory(request, e.Node.Data, PsGetCurrentProcess(),
+                                &e.Information, sizeof(e.Information), KernelMode, &copied);
+                            if (NT_SUCCESS(status) && copied != sizeof(e.Information))
+                                status = STATUS_PARTIAL_COPY;
                         }
                     }
-                    __except (EXCEPTION_EXECUTE_HANDLER) { status = GetExceptionCode(); }
-                    KeUnstackDetachProcess(&state);
                     if (!NT_SUCCESS(status)) return status;
                     if (!payloadSize) payloadSize = e.Node.DataSize;
                     if (e.Node.DataSize != payloadSize || !UserRange(current, sizeof(e.Node)) ||
@@ -1905,6 +1868,7 @@ namespace helper
                         if (!NT_SUCCESS(status)) break;
                         info.InstalledDr7 = t.Items[i].NewContext.Dr7;
                         RtlCopyMemory(results[i].Data.Mapping, &info, sizeof(info));
+                        results[i].Data.Dirty = TRUE;
                     }
                     if (!NT_SUCCESS(status)) break;
                     status = ApplySelected(t);
@@ -1977,6 +1941,7 @@ namespace helper
                                 info.EnabledSlotMask |= 1UL << s; ++info.EnabledBreakpointCount; ++breakpoints;
                             }
                         RtlCopyMemory(results[i].Data.Mapping, &info, sizeof(info));
+                        results[i].Data.Dirty = TRUE;
                     }
                     captured = TRUE;
                 } while (false);
@@ -2578,116 +2543,403 @@ namespace helper
                 return STATUS_NOT_FOUND;
             }
 
-            KAPC_STATE apc_state = {};
-            BOOLEAN attached = FALSE;
+            //
+            // ========================================================
+            // Target Process PEB / LDR inspection
+            //
+            // The driver is manually mapped (its exception directory is
+            // not registered), so target memory is read with
+            // MmCopyVirtualMemory instead of attached direct access.
+            // ========================================================
+            //
 
-            __try
+            status = STATUS_NOT_FOUND;
+
+            struct DLL_PEB_VIEW64
             {
-                KeStackAttachProcess(process, &apc_state);
-                attached = TRUE;
+                UCHAR Reserved[0x18];
+                PVOID Ldr;
+            };
 
-                if (peb->Ldr == nullptr || peb->Ldr->InMemoryOrderModuleList.Flink == nullptr)
-                {
-                    status = STATUS_NOT_FOUND;
-                    __leave;
-                }
+            struct DLL_PEB_LDR_DATA_VIEW64
+            {
+                UCHAR Reserved1[8];
+                PVOID Reserved2[3];
+                LIST_ENTRY InMemoryOrderModuleList;
+            };
 
+            DLL_PEB_VIEW64 peb_view = {};
+            SIZE_T copied = 0;
+
+            status =
+                MmCopyVirtualMemory(
+                    process,
+                    peb,
+                    PsGetCurrentProcess(),
+                    &peb_view,
+                    sizeof(peb_view),
+                    KernelMode,
+                    &copied
+                );
+
+            if (!NT_SUCCESS(status) || copied != sizeof(peb_view))
+            {
+                ObDereferenceObject(process);
+                return NT_SUCCESS(status) ? STATUS_PARTIAL_COPY : status;
+            }
+
+            DLL_PEB_LDR_DATA_VIEW64* ldr =
+                static_cast<DLL_PEB_LDR_DATA_VIEW64*>(peb_view.Ldr);
+
+            if (ldr == nullptr)
+            {
+                ObDereferenceObject(process);
+                return STATUS_NOT_FOUND;
+            }
+
+            DLL_PEB_LDR_DATA_VIEW64 ldr_view = {};
+
+            copied = 0;
+
+            status =
+                MmCopyVirtualMemory(
+                    process,
+                    ldr,
+                    PsGetCurrentProcess(),
+                    &ldr_view,
+                    sizeof(ldr_view),
+                    KernelMode,
+                    &copied
+                );
+
+            if (!NT_SUCCESS(status) || copied != sizeof(ldr_view))
+            {
+                ObDereferenceObject(process);
+                return NT_SUCCESS(status) ? STATUS_PARTIAL_COPY : status;
+            }
+
+            if (ldr_view.InMemoryOrderModuleList.Flink == nullptr)
+            {
+                ObDereferenceObject(process);
+                return STATUS_NOT_FOUND;
+            }
+
+            {
                 UNICODE_STRING kernel32_name = {};
                 RtlInitUnicodeString(&kernel32_name, L"kernel32.dll");
 
-                PLIST_ENTRY list_head = &peb->Ldr->InMemoryOrderModuleList;
-                PLIST_ENTRY current = list_head->Flink;
+                PLIST_ENTRY list_head = &ldr->InMemoryOrderModuleList;
+                PLIST_ENTRY current = ldr_view.InMemoryOrderModuleList.Flink;
 
-                while (current != list_head)
+                ULONG module_walk = 0;
+
+                while (current != nullptr && current != list_head)
                 {
+                    if (++module_walk > 4096)
+                    {
+                        status = STATUS_DATA_ERROR;
+                        break;
+                    }
+
+                    LIST_ENTRY links = {};
+
+                    copied = 0;
+
+                    status =
+                        MmCopyVirtualMemory(
+                            process,
+                            current,
+                            PsGetCurrentProcess(),
+                            &links,
+                            sizeof(links),
+                            KernelMode,
+                            &copied
+                        );
+
+                    if (!NT_SUCCESS(status) || copied != sizeof(links))
+                    {
+                        status = NT_SUCCESS(status) ? STATUS_PARTIAL_COPY : status;
+                        break;
+                    }
+
                     PLDR_DATA_TABLE_ENTRY entry = CONTAINING_RECORD(
                         current,
                         LDR_DATA_TABLE_ENTRY,
                         InMemoryOrderLinks
                     );
 
-                    if (entry->BaseDllName.Buffer != nullptr)
+                    LDR_DATA_TABLE_ENTRY local_entry = {};
+
+                    copied = 0;
+
+                    status =
+                        MmCopyVirtualMemory(
+                            process,
+                            entry,
+                            PsGetCurrentProcess(),
+                            &local_entry,
+                            sizeof(local_entry),
+                            KernelMode,
+                            &copied
+                        );
+
+                    if (!NT_SUCCESS(status) || copied != sizeof(local_entry))
                     {
-                        if (RtlEqualUnicodeString(&entry->BaseDllName, &kernel32_name, TRUE))
+                        status = NT_SUCCESS(status) ? STATUS_PARTIAL_COPY : status;
+                        break;
+                    }
+
+                    // The mapped driver has no exception directory: never let
+                    // RtlEqualUnicodeString read the target's BaseDllName.Buffer
+                    // directly (0x1E on 2026-12-29, nt!RtlCompareMemory). Copy the
+                    // name into a kernel buffer with MmCopyVirtualMemory first.
+                    BOOLEAN is_kernel32 = FALSE;
+
+                    if (local_entry.BaseDllName.Buffer != nullptr &&
+                        local_entry.BaseDllName.Length > 0 &&
+                        local_entry.BaseDllName.Length <= local_entry.BaseDllName.MaximumLength &&
+                        (local_entry.BaseDllName.Length % sizeof(WCHAR)) == 0 &&
+                        local_entry.BaseDllName.Length <= 64 * sizeof(WCHAR))
+                    {
+                        WCHAR name_buffer[64] = {};
+                        SIZE_T name_bytes = local_entry.BaseDllName.Length;
+                        SIZE_T name_copied = 0;
+
+                        NTSTATUS name_status =
+                            MmCopyVirtualMemory(
+                                process,
+                                local_entry.BaseDllName.Buffer,
+                                PsGetCurrentProcess(),
+                                name_buffer,
+                                name_bytes,
+                                KernelMode,
+                                &name_copied
+                            );
+
+                        if (NT_SUCCESS(name_status) && name_copied == name_bytes)
                         {
-                            information->Kernel32Found = TRUE;
-                            information->Kernel32Base = entry->DllBase;
-                            information->Kernel32Size = entry->SizeOfImage;
+                            UNICODE_STRING local_name = {};
+                            local_name.Buffer = name_buffer;
+                            local_name.Length = static_cast<USHORT>(name_bytes);
+                            local_name.MaximumLength = static_cast<USHORT>(sizeof(name_buffer));
 
-                            //
-                            // ========================================
-                            // PE export parsing
-                            // ========================================
-                            //
-                            PUCHAR image_base = static_cast<PUCHAR>(entry->DllBase);
-                            PHELPER_IMAGE_DOS_HEADER dos = reinterpret_cast<PHELPER_IMAGE_DOS_HEADER>(image_base);
-
-                            if (dos->e_magic != IMAGE_DOS_SIGNATURE)
-                            {
-                                status = STATUS_INVALID_IMAGE_FORMAT;
-                                __leave;
-                            }
-
-                            PHELPER_IMAGE_NT_HEADERS64 nt = reinterpret_cast<PHELPER_IMAGE_NT_HEADERS64>(image_base + dos->e_lfanew);
-
-                            if (nt->Signature != IMAGE_NT_SIGNATURE)
-                            {
-                                status = STATUS_INVALID_IMAGE_FORMAT;
-                                __leave;
-                            }
-
-                            const HELPER_IMAGE_DATA_DIRECTORY& export_directory_entry =
-                                nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
-
-                            if (export_directory_entry.VirtualAddress == 0 || export_directory_entry.Size == 0)
-                            {
-                                status = STATUS_NOT_FOUND;
-                                __leave;
-                            }
-
-                            PHELPER_IMAGE_EXPORT_DIRECTORY exports = reinterpret_cast<PHELPER_IMAGE_EXPORT_DIRECTORY>(
-                                image_base + export_directory_entry.VirtualAddress
-                                );
-
-                            PULONG names = reinterpret_cast<PULONG>(image_base + exports->AddressOfNames);
-                            PUSHORT ordinals = reinterpret_cast<PUSHORT>(image_base + exports->AddressOfNameOrdinals);
-                            PULONG functions = reinterpret_cast<PULONG>(image_base + exports->AddressOfFunctions);
-
-                            for (ULONG index = 0; index < exports->NumberOfNames; ++index)
-                            {
-                                PCSTR function_name = reinterpret_cast<PCSTR>(image_base + names[index]);
-
-                                if (strcmp(function_name, "LoadLibraryW") == 0)
-                                {
-                                    const USHORT ordinal = ordinals[index];
-                                    const ULONG function_rva = functions[ordinal];
-
-                                    information->LoadLibraryAddress = image_base + function_rva;
-                                    information->LoadLibraryFound = TRUE;
-
-                                    status = STATUS_SUCCESS;
-                                    __leave;
-                                }
-                            }
-
-                            status = STATUS_NOT_FOUND;
-                            __leave;
+                            is_kernel32 = RtlEqualUnicodeString(&local_name, &kernel32_name, TRUE);
                         }
                     }
 
-                    current = current->Flink;
+                    if (is_kernel32)
+                    {
+                        information->Kernel32Found = TRUE;
+                        information->Kernel32Base = local_entry.DllBase;
+                        information->Kernel32Size = local_entry.SizeOfImage;
+
+                        //
+                        // ========================================
+                        // PE export parsing (MmCopyVirtualMemory)
+                        // ========================================
+                        //
+
+                        PUCHAR image_base = static_cast<PUCHAR>(local_entry.DllBase);
+                        NTSTATUS parse_status = STATUS_SUCCESS;
+
+                        HELPER_IMAGE_DOS_HEADER dos = {};
+
+                        copied = 0;
+
+                        parse_status =
+                            MmCopyVirtualMemory(
+                                process,
+                                image_base,
+                                PsGetCurrentProcess(),
+                                &dos,
+                                sizeof(dos),
+                                KernelMode,
+                                &copied
+                            );
+
+                        if (!NT_SUCCESS(parse_status) || copied != sizeof(dos))
+                        {
+                            status = NT_SUCCESS(parse_status) ? STATUS_PARTIAL_COPY : parse_status;
+                            break;
+                        }
+
+                        if (dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew <= 0)
+                        {
+                            status = STATUS_INVALID_IMAGE_FORMAT;
+                            break;
+                        }
+
+                        HELPER_IMAGE_NT_HEADERS64 nt = {};
+
+                        copied = 0;
+
+                        parse_status =
+                            MmCopyVirtualMemory(
+                                process,
+                                image_base + dos.e_lfanew,
+                                PsGetCurrentProcess(),
+                                &nt,
+                                sizeof(nt),
+                                KernelMode,
+                                &copied
+                            );
+
+                        if (!NT_SUCCESS(parse_status) || copied != sizeof(nt))
+                        {
+                            status = NT_SUCCESS(parse_status) ? STATUS_PARTIAL_COPY : parse_status;
+                            break;
+                        }
+
+                        if (nt.Signature != IMAGE_NT_SIGNATURE)
+                        {
+                            status = STATUS_INVALID_IMAGE_FORMAT;
+                            break;
+                        }
+
+                        const HELPER_IMAGE_DATA_DIRECTORY& export_directory_entry =
+                            nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+
+                        if (export_directory_entry.VirtualAddress == 0 || export_directory_entry.Size == 0)
+                        {
+                            status = STATUS_NOT_FOUND;
+                            break;
+                        }
+
+                        HELPER_IMAGE_EXPORT_DIRECTORY exports = {};
+
+                        copied = 0;
+
+                        parse_status =
+                            MmCopyVirtualMemory(
+                                process,
+                                image_base + export_directory_entry.VirtualAddress,
+                                PsGetCurrentProcess(),
+                                &exports,
+                                sizeof(exports),
+                                KernelMode,
+                                &copied
+                            );
+
+                        if (!NT_SUCCESS(parse_status) || copied != sizeof(exports))
+                        {
+                            status = NT_SUCCESS(parse_status) ? STATUS_PARTIAL_COPY : parse_status;
+                            break;
+                        }
+
+                        BOOLEAN name_found = FALSE;
+
+                        for (ULONG index = 0; index < exports.NumberOfNames; ++index)
+                        {
+                            ULONG name_rva = 0;
+
+                            copied = 0;
+
+                            parse_status =
+                                MmCopyVirtualMemory(
+                                    process,
+                                    image_base + exports.AddressOfNames + static_cast<SIZE_T>(index) * sizeof(ULONG),
+                                    PsGetCurrentProcess(),
+                                    &name_rva,
+                                    sizeof(name_rva),
+                                    KernelMode,
+                                    &copied
+                                );
+
+                            if (!NT_SUCCESS(parse_status) || copied != sizeof(name_rva))
+                            {
+                                parse_status = NT_SUCCESS(parse_status) ? STATUS_PARTIAL_COPY : parse_status;
+                                break;
+                            }
+
+                            CHAR function_name[32] = {};
+
+                            copied = 0;
+
+                            parse_status =
+                                MmCopyVirtualMemory(
+                                    process,
+                                    image_base + name_rva,
+                                    PsGetCurrentProcess(),
+                                    function_name,
+                                    sizeof(function_name) - 1,
+                                    KernelMode,
+                                    &copied
+                                );
+
+                            if (!NT_SUCCESS(parse_status) || copied == 0)
+                            {
+                                parse_status = NT_SUCCESS(parse_status) ? STATUS_PARTIAL_COPY : parse_status;
+                                break;
+                            }
+
+                            if (strcmp(function_name, "LoadLibraryW") == 0)
+                            {
+                                USHORT ordinal = 0;
+
+                                copied = 0;
+
+                                parse_status =
+                                    MmCopyVirtualMemory(
+                                        process,
+                                        image_base + exports.AddressOfNameOrdinals + static_cast<SIZE_T>(index) * sizeof(USHORT),
+                                        PsGetCurrentProcess(),
+                                        &ordinal,
+                                        sizeof(ordinal),
+                                        KernelMode,
+                                        &copied
+                                    );
+
+                                if (!NT_SUCCESS(parse_status) || copied != sizeof(ordinal))
+                                {
+                                    parse_status = NT_SUCCESS(parse_status) ? STATUS_PARTIAL_COPY : parse_status;
+                                    break;
+                                }
+
+                                ULONG function_rva = 0;
+
+                                copied = 0;
+
+                                parse_status =
+                                    MmCopyVirtualMemory(
+                                        process,
+                                        image_base + exports.AddressOfFunctions + static_cast<SIZE_T>(ordinal) * sizeof(ULONG),
+                                        PsGetCurrentProcess(),
+                                        &function_rva,
+                                        sizeof(function_rva),
+                                        KernelMode,
+                                        &copied
+                                    );
+
+                                if (!NT_SUCCESS(parse_status) || copied != sizeof(function_rva))
+                                {
+                                    parse_status = NT_SUCCESS(parse_status) ? STATUS_PARTIAL_COPY : parse_status;
+                                    break;
+                                }
+
+                                information->LoadLibraryAddress = image_base + function_rva;
+                                information->LoadLibraryFound = TRUE;
+                                name_found = TRUE;
+                                break;
+                            }
+                        }
+
+                        if (name_found)
+                        {
+                            status = STATUS_SUCCESS;
+                            break;
+                        }
+
+                        status = NT_SUCCESS(parse_status) ? STATUS_NOT_FOUND : parse_status;
+                        break;
+                    }
+
+                    current = links.Flink;
                 }
 
-                status = STATUS_NOT_FOUND;
-            }
-            __except (EXCEPTION_EXECUTE_HANDLER)
-            {
-                status = GetExceptionCode();
-            }
-
-            if (attached)
-            {
-                KeUnstackDetachProcess(&apc_state);
+                if (NT_SUCCESS(status) && !information->LoadLibraryFound)
+                {
+                    status = STATUS_NOT_FOUND;
+                }
             }
 
             if (!NT_SUCCESS(status) || !information->LoadLibraryFound)
@@ -2996,29 +3248,41 @@ namespace helper
         inline NTSTATUS TransferThreadContext(PETHREAD thread, PCONTEXT context, BOOLEAN set)
         {
             hwbp_internal::LOCKED_USER_BUFFER buffer = {};
+            PEPROCESS owner = PsGetCurrentProcess();
             NTSTATUS status = hwbp_internal::AllocateUser(NtCurrentProcess(), sizeof(CONTEXT), &buffer.Address);
             if (!NT_SUCCESS(status)) return status;
-            __try
+            status = hwbp_internal::LockUser(buffer, sizeof(CONTEXT), owner);
+            if (!NT_SUCCESS(status))
             {
-                status = hwbp_internal::LockUser(buffer, sizeof(CONTEXT));
-                if (NT_SUCCESS(status) && buffer.Mapping == nullptr)
-                    status = STATUS_INSUFFICIENT_RESOURCES;
-                if (NT_SUCCESS(status))
-                {
-                    RtlCopyMemory(buffer.Mapping, context, sizeof(CONTEXT));
-                    auto user_context = static_cast<PCONTEXT>(buffer.Address);
-                    status = set ? PsSetContextThread(thread, user_context, UserMode)
-                        : PsGetContextThread(thread, user_context, UserMode);
-                    if (NT_SUCCESS(status) && !set)
-                        RtlCopyMemory(context, buffer.Mapping, sizeof(CONTEXT));
-                }
-            }
-            __finally
-            {
-                hwbp_internal::UnlockUser(buffer);
                 hwbp_internal::RecordFailure(status,
                     hwbp_internal::ReleaseUser(NtCurrentProcess(), buffer.Address));
+                return status;
             }
+            // Both PsGetContextThread and PsSetContextThread read ContextFlags
+            // from the user buffer, so the input context is always copied there
+            // first (the old MDL mapping did this with RtlCopyMemory).
+            {
+                SIZE_T copied = 0;
+                status = MmCopyVirtualMemory(owner, context, owner, buffer.Address,
+                    sizeof(CONTEXT), KernelMode, &copied);
+                if (NT_SUCCESS(status) && copied != sizeof(CONTEXT)) status = STATUS_PARTIAL_COPY;
+            }
+            if (NT_SUCCESS(status))
+            {
+                auto user_context = static_cast<PCONTEXT>(buffer.Address);
+                status = set ? PsSetContextThread(thread, user_context, UserMode)
+                    : PsGetContextThread(thread, user_context, UserMode);
+            }
+            if (NT_SUCCESS(status) && !set)
+            {
+                SIZE_T copied = 0;
+                status = MmCopyVirtualMemory(owner, buffer.Address, owner, context,
+                    sizeof(CONTEXT), KernelMode, &copied);
+                if (NT_SUCCESS(status) && copied != sizeof(CONTEXT)) status = STATUS_PARTIAL_COPY;
+            }
+            hwbp_internal::RecordFailure(status, hwbp_internal::UnlockUser(buffer));
+            hwbp_internal::RecordFailure(status,
+                hwbp_internal::ReleaseUser(NtCurrentProcess(), buffer.Address));
             return status;
         }
 
@@ -3783,8 +4047,186 @@ namespace helper
         //
         // -------------------------------------------------------------
         // TerminateThread: 특정 타겟 스레드 안전 강제 종료
+        //
+        // Windows 11 24H2/26300 커널은 ZwTerminateThread/NtTerminateThread를
+        // export하지 않는다. export 조회가 실패하면 ntoskrnl 이미지에서
+        // PspTerminateThreadByPointer의 고유 프롤로그를 읽기 전용으로 검색해
+        // 호출한다(SSDT 접근·훅 없음, 문서화되지 않은 내부 루틴).
         // -------------------------------------------------------------
         //
+        namespace terminate_thread_internal
+        {
+            // ntkrnlmp.pdb 10.0.26100.10248 (RVA 0x903950). 로컬 ntoskrnl.exe와
+            // 동일 이미지(SHA256 일치)에서 유일하게 일치하는 48바이트 프롤로그.
+            // VOID PspTerminateThreadByPointer(PETHREAD Thread, NTSTATUS ExitStatus, BOOLEAN DirectTerminate)
+            inline constexpr UCHAR kPspTerminatePrologue[] =
+            {
+                0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10,
+                0x48, 0x89, 0x74, 0x24, 0x18, 0x57, 0x48, 0x83, 0xEC, 0x30,
+                0x8B, 0x81, 0xA0, 0x05, 0x00, 0x00, 0x41, 0x8A, 0xE8,
+                0x48, 0x8B, 0xB9, 0x20, 0x02, 0x00, 0x00, 0x8B, 0xF2,
+                0x48, 0x8B, 0xD9, 0xA8, 0x20, 0x75, 0x6E, 0x40, 0x84, 0xED
+            };
+
+            using PSP_TERMINATE_THREAD_BY_POINTER = VOID(NTAPI*)(PETHREAD, NTSTATUS, BOOLEAN);
+
+            inline PVOID FindPattern(
+                _In_reads_bytes_(size) const UCHAR* base,
+                _In_ SIZE_T size,
+                _In_reads_(length) const UCHAR* pattern,
+                _In_ SIZE_T length
+            )
+            {
+                if (base == nullptr || pattern == nullptr || length == 0 || size < length)
+                    return nullptr;
+
+                const SIZE_T last = size - length;
+                for (SIZE_T i = 0; i <= last; ++i)
+                {
+                    if (base[i] == pattern[0] &&
+                        RtlCompareMemory(base + i, pattern, length) == length)
+                    {
+                        return const_cast<UCHAR*>(base + i);
+                    }
+                }
+                return nullptr;
+            }
+
+            inline PVOID ResolveNtImageBase(_Out_ PSIZE_T image_size)
+            {
+                *image_size = 0;
+
+                UNICODE_STRING routine = RTL_CONSTANT_STRING(L"ZwClose");
+                PVOID any = MmGetSystemRoutineAddress(&routine);
+                if (any == nullptr)
+                    return nullptr;
+
+                ULONG_PTR page = reinterpret_cast<ULONG_PTR>(any) & ~static_cast<ULONG_PTR>(PAGE_SIZE - 1);
+
+                // The mapped driver has no registered exception directory, so a
+                // direct read of an unmapped kernel page inside __try would
+                // bugcheck instead of being caught. Read every candidate page
+                // with MmCopyMemory (returns a status, never raises).
+                for (ULONG step = 0; step < 0x4000; ++step)
+                {
+                    MM_COPY_ADDRESS dos_source = {};
+                    dos_source.VirtualAddress = reinterpret_cast<PVOID>(page);
+                    HELPER_IMAGE_DOS_HEADER dos = {};
+                    SIZE_T copied = 0;
+                    NTSTATUS copy_status = MmCopyMemory(&dos, dos_source, sizeof(dos), MM_COPY_MEMORY_VIRTUAL, &copied);
+                    if (NT_SUCCESS(copy_status) && copied == sizeof(dos) &&
+                        dos.e_magic == IMAGE_DOS_SIGNATURE &&
+                        dos.e_lfanew > 0 && dos.e_lfanew < 0x1000)
+                    {
+                        MM_COPY_ADDRESS nt_source = {};
+                        nt_source.VirtualAddress = reinterpret_cast<PVOID>(page + static_cast<ULONG>(dos.e_lfanew));
+                        HELPER_IMAGE_NT_HEADERS64 nt = {};
+                        copied = 0;
+                        copy_status = MmCopyMemory(&nt, nt_source, sizeof(nt), MM_COPY_MEMORY_VIRTUAL, &copied);
+                        if (NT_SUCCESS(copy_status) && copied == sizeof(nt) &&
+                            nt.Signature == IMAGE_NT_SIGNATURE &&
+                            nt.OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC &&
+                            nt.OptionalHeader.SizeOfImage > 0x100000 &&
+                            nt.OptionalHeader.SizeOfImage <= 0x8000000)
+                        {
+                            *image_size = nt.OptionalHeader.SizeOfImage;
+                            return reinterpret_cast<PVOID>(page);
+                        }
+                    }
+                    if (page < 0x10000)
+                        break;
+                    page -= PAGE_SIZE;
+                }
+                return nullptr;
+            }
+
+            // MmCopyMemory-based pattern search over the loaded nt image extent.
+            // No direct dereference and no SEH dependency (mapped driver has no
+            // registered exception directory).
+            inline PVOID FindPatternInImage(
+                _In_ PVOID image_base,
+                _In_ SIZE_T image_size,
+                _In_reads_(length) const UCHAR* pattern,
+                _In_ SIZE_T length)
+            {
+                if (image_base == nullptr || pattern == nullptr || length == 0 || image_size < length)
+                    return nullptr;
+
+                const SIZE_T chunk = 0x10000;
+                const SIZE_T buffer_size = chunk + length;
+                // MmCopyMemory may run its internal copy at DISPATCH_LEVEL:
+                // MiCopySinglePage maps a non-resident source page in
+                // hyperspace (MiMapPageInHyperSpaceWorker does mov cr8,2) and
+                // then calls memcpy. The destination must therefore be
+                // NON_PAGED; a paged destination faulted at IRQL 2 and
+                // bugchecked 0xA (2026-12-29 14:25:49).
+                PUCHAR buffer = static_cast<PUCHAR>(
+                    ExAllocatePool2(POOL_FLAG_NON_PAGED, buffer_size, 'KmHA'));
+                if (buffer == nullptr)
+                    return nullptr;
+
+                PVOID result = nullptr;
+                SIZE_T offset = 0;
+                while (offset + length <= image_size)
+                {
+                    SIZE_T to_copy = image_size - offset;
+                    if (to_copy > buffer_size) to_copy = buffer_size;
+
+                    MM_COPY_ADDRESS source = {};
+                    source.VirtualAddress = reinterpret_cast<PVOID>(
+                        reinterpret_cast<ULONG_PTR>(image_base) + offset);
+                    SIZE_T copied = 0;
+                    NTSTATUS copy_status = MmCopyMemory(buffer, source, to_copy,
+                        MM_COPY_MEMORY_VIRTUAL, &copied);
+                    if (!NT_SUCCESS(copy_status) || copied < length)
+                        break;
+
+                    for (SIZE_T i = 0; i + length <= copied; ++i)
+                    {
+                        if (buffer[i] == pattern[0] &&
+                            RtlCompareMemory(buffer + i, pattern, length) == length)
+                        {
+                            result = reinterpret_cast<PVOID>(
+                                reinterpret_cast<ULONG_PTR>(image_base) + offset + i);
+                            break;
+                        }
+                    }
+                    if (result != nullptr)
+                        break;
+
+                    if (copied < to_copy)
+                        break;
+                    if (copied <= length)
+                        break;
+                    offset += copied - (length - 1);
+                }
+
+                helper::allocate::kernelmode::FreeKernelMemory(buffer);
+                return result;
+            }
+
+            inline NTSTATUS TerminateViaPattern(_In_ PETHREAD thread, _In_ NTSTATUS exit_status)
+            {
+                SIZE_T image_size = 0;
+                PVOID base = ResolveNtImageBase(&image_size);
+                if (base == nullptr || image_size == 0)
+                    return STATUS_PROCEDURE_NOT_FOUND;
+
+                PVOID found = FindPatternInImage(
+                    base,
+                    image_size,
+                    kPspTerminatePrologue,
+                    sizeof(kPspTerminatePrologue));
+
+                if (found == nullptr)
+                    return STATUS_PROCEDURE_NOT_FOUND;
+
+                auto routine = reinterpret_cast<PSP_TERMINATE_THREAD_BY_POINTER>(found);
+                routine(thread, exit_status, TRUE);
+                return STATUS_SUCCESS;
+            }
+        }
+
         inline NTSTATUS TerminateThread(
             _In_ HANDLE thread_id,
             _In_ NTSTATUS exit_status
@@ -3798,43 +4240,46 @@ namespace helper
             if (!NT_SUCCESS(status))
                 return status;
 
-            //
-            // 1. ObOpenObjectByPointer를 통해 커널 스레드 핸들 획득 (THREAD_TERMINATE 권한)
-            //
-            HANDLE thread_handle = nullptr;
-            status = ObOpenObjectByPointer(
-                thread,
-                OBJ_KERNEL_HANDLE,
-                nullptr,
-                THREAD_TERMINATE,
-                *PsThreadType,
-                KernelMode,
-                &thread_handle
-            );
-
-            if (NT_SUCCESS(status))
+            if (thread == PsGetCurrentThread())
             {
-                //
-                // 2. 표준 커널 루틴 ZwTerminateThread를 호출하여 안전하게 종료
-                //
-                UNICODE_STRING routine_name = RTL_CONSTANT_STRING(L"ZwTerminateThread");
-                using TERMINATE_THREAD = NTSTATUS(NTAPI*)(HANDLE, NTSTATUS);
-                auto terminate = reinterpret_cast<TERMINATE_THREAD>(MmGetSystemRoutineAddress(&routine_name));
-                status = terminate ? terminate(thread_handle, exit_status) : STATUS_PROCEDURE_NOT_FOUND;
-                ZwClose(thread_handle);
+                ObDereferenceObject(thread);
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            //
+            // 1. ZwTerminateThread가 export되는 빌드: 기존 경로 유지
+            //
+            UNICODE_STRING routine_name = RTL_CONSTANT_STRING(L"ZwTerminateThread");
+            using TERMINATE_THREAD = NTSTATUS(NTAPI*)(HANDLE, NTSTATUS);
+            auto terminate = reinterpret_cast<TERMINATE_THREAD>(MmGetSystemRoutineAddress(&routine_name));
+
+            if (terminate != nullptr)
+            {
+                HANDLE thread_handle = nullptr;
+                status = ObOpenObjectByPointer(
+                    thread,
+                    OBJ_KERNEL_HANDLE,
+                    nullptr,
+                    THREAD_TERMINATE,
+                    *PsThreadType,
+                    KernelMode,
+                    &thread_handle
+                );
+
+                if (NT_SUCCESS(status))
+                {
+                    status = terminate(thread_handle, exit_status);
+                    ZwClose(thread_handle);
+                }
             }
             else
             {
                 //
-                // 3. Fallback: 컨텍스트 리다이렉션을 통한 유저 모드 종료 유도
+                // 2. 미수출 빌드: ntoskrnl 내부 PspTerminateThreadByPointer를
+                //    읽기 전용 시그니처 스캔으로 찾아 직접 호출한다.
+                //    (PETHREAD를 직접 받으므로 커널 핸들/PreviousMode 문제 없음)
                 //
-                CONTEXT ctx = {};
-                ctx.ContextFlags = CONTEXT_CONTROL;
-                if (NT_SUCCESS(TransferThreadContext(thread, &ctx, FALSE)))
-                {
-                    ctx.Rip = 0;
-                    status = TransferThreadContext(thread, &ctx, TRUE);
-                }
+                status = terminate_thread_internal::TerminateViaPattern(thread, exit_status);
             }
 
             ObDereferenceObject(thread);
@@ -4176,11 +4621,15 @@ namespace helper
                 // ---------------------------------------------------------
                 //
 
+                // NON_PAGED: destination of MmCopyMemory for a kernel VA
+                // source, whose copy may run at DISPATCH_LEVEL (hyperspace
+                // mapping of a non-resident source page).
                 PUCHAR pattern_buffer =
                     static_cast<PUCHAR>(
-                        helper::allocate::kernelmode::
-                        AllocateKernelMemory(
-                            pattern_size
+                        ExAllocatePool2(
+                            POOL_FLAG_NON_PAGED,
+                            pattern_size,
+                            'KmHA'
                         )
                         );
 
@@ -4223,68 +4672,57 @@ namespace helper
                     //
                     // SourceValue = SourceProcess User VA
                     //
+                    // MmCopyVirtualMemory: the mapped driver has no
+                    // registered exception directory, so attached direct
+                    // reads cannot rely on __try/__except.
+                    //
 
-                    KAPC_STATE apc_state = {};
+                    SIZE_T copied_pattern = 0;
 
-                    KeStackAttachProcess(
-                        source_process,
-                        &apc_state
-                    );
-
-                    __try
-                    {
-                        ProbeForRead(
+                    NTSTATUS pattern_status =
+                        MmCopyVirtualMemory(
+                            source_process,
                             source_value,
-                            pattern_size,
-                            sizeof(UCHAR)
-                        );
-
-                        RtlCopyMemory(
+                            PsGetCurrentProcess(),
                             pattern_buffer,
-                            source_value,
-                            pattern_size
+                            pattern_size,
+                            KernelMode,
+                            &copied_pattern
                         );
 
-                        pattern_copy_success =
-                            TRUE;
-                    }
-                    __except (
-                        EXCEPTION_EXECUTE_HANDLER
-                        )
-                    {
-                        pattern_copy_success =
-                            FALSE;
-                    }
-
-                    KeUnstackDetachProcess(
-                        &apc_state
-                    );
+                    pattern_copy_success =
+                        (NT_SUCCESS(pattern_status) && copied_pattern == pattern_size)
+                        ? TRUE
+                        : FALSE;
                 }
                 else
                 {
                     //
                     // SourceValue = Kernel VA
                     //
+                    // MmCopyMemory returns a status instead of raising: the
+                    // mapped driver has no exception directory, so an invalid
+                    // kernel VA inside __try would bugcheck.
+                    //
 
-                    __try
-                    {
-                        RtlCopyMemory(
+                    MM_COPY_ADDRESS kernel_source = {};
+                    kernel_source.VirtualAddress = source_value;
+
+                    SIZE_T copied_pattern = 0;
+
+                    NTSTATUS pattern_status =
+                        MmCopyMemory(
                             pattern_buffer,
-                            source_value,
-                            pattern_size
+                            kernel_source,
+                            pattern_size,
+                            MM_COPY_MEMORY_VIRTUAL,
+                            &copied_pattern
                         );
 
-                        pattern_copy_success =
-                            TRUE;
-                    }
-                    __except (
-                        EXCEPTION_EXECUTE_HANDLER
-                        )
-                    {
-                        pattern_copy_success =
-                            FALSE;
-                    }
-                }
+                    pattern_copy_success =
+                        (NT_SUCCESS(pattern_status) && copied_pattern == pattern_size)
+                        ? TRUE
+                        : FALSE;                }
 
 
                 if (!pattern_copy_success)
@@ -4535,57 +4973,35 @@ namespace helper
                                     );
 
 
-                            BOOLEAN copy_success =
-                                FALSE;
-
-
+                                                        //
+                            // P1: copy with MmCopyVirtualMemory. This driver is manually mapped
+                            // (no exception directory registered), so its own __try/__except
+                            // cannot catch a fault. If the target process decommits or frees a
+                            // page between ZwQueryVirtualMemory and this read, a raw attached
+                            // RtlCopyMemory faults and bugchecks 0x1E (2026-12-29).
+                            // MmCopyVirtualMemory resolves the fault inside ntoskrnl and
+                            // reports a status instead of raising.
                             //
-                            // Attach only for the target memory copy.
-                            // Actual memcmp scanning happens after detach.
-                            //
-
-                            KAPC_STATE apc_state = {};
-
-                            KeStackAttachProcess(
+                            SIZE_T copied_bytes = 0;
+                            NTSTATUS copy_status = MmCopyVirtualMemory(
                                 target_process,
-                                &apc_state
-                            );
+                                target_chunk_address,
+                                PsGetCurrentProcess(),
+                                scan_buffer,
+                                copy_size,
+                                KernelMode,
+                                &copied_bytes);
 
+                            BOOLEAN copy_success =
+                                (NT_SUCCESS(copy_status) && copied_bytes > 0) ? TRUE : FALSE;
 
-                            __try
+                            if (copy_success && copied_bytes < copy_size)
                             {
-                                ProbeForRead(
-                                    target_chunk_address,
-                                    copy_size,
-                                    sizeof(UCHAR)
-                                );
-
-
-                                RtlCopyMemory(
-                                    scan_buffer,
-                                    target_chunk_address,
-                                    copy_size
-                                );
-
-
-                                copy_success =
-                                    TRUE;
-                            }
-                            __except (
-                                EXCEPTION_EXECUTE_HANDLER
-                                )
-                            {
-                                copy_success =
-                                    FALSE;
+                                copy_size = copied_bytes;
                             }
 
 
-                            KeUnstackDetachProcess(
-                                &apc_state
-                            );
-
-
-                            if (copy_success)
+if (copy_success)
                             {
                                 if (
                                     copy_size >=
@@ -5388,49 +5804,33 @@ namespace helper
                 FALSE;
 
 
-            KAPC_STATE apc_state = {};
+            //
+            // KernelBuffer -> RequestProcess User VA via MmCopyVirtualMemory
+            // (the mapped driver cannot rely on __try/__except for user
+            // address faults).
+            //
 
+            SIZE_T copied_user = 0;
 
-            KeStackAttachProcess(
-                request_process,
-                &apc_state
-            );
-
-
-            __try
-            {
-                ProbeForWrite(
+            status =
+                MmCopyVirtualMemory(
+                    PsGetCurrentProcess(),
+                    kernel_buffer,
+                    request_process,
                     request_user_buffer,
                     read_size,
-                    sizeof(UCHAR)
+                    KernelMode,
+                    &copied_user
                 );
 
-
-                RtlCopyMemory(
-                    request_user_buffer,
-                    kernel_buffer,
-                    read_size
-                );
-
-
-                write_success =
-                    TRUE;
-            }
-            __except (
-                EXCEPTION_EXECUTE_HANDLER
-                )
+            if (NT_SUCCESS(status) && copied_user == read_size)
             {
-                write_success =
-                    FALSE;
-
-                status =
-                    GetExceptionCode();
+                write_success = TRUE;
             }
-
-
-            KeUnstackDetachProcess(
-                &apc_state
-            );
+            else if (NT_SUCCESS(status))
+            {
+                status = STATUS_PARTIAL_COPY;
+            }
 
 
             ObDereferenceObject(
@@ -5583,74 +5983,48 @@ namespace helper
                 FALSE;
 
 
-            KAPC_STATE apc_state = {};
+            //
+            // Copy the string into the request process with
+            // MmCopyVirtualMemory and append the terminator separately.
+            // The mapped driver has no exception directory, so attached
+            // direct writes cannot rely on __try/__except.
+            //
 
+            SIZE_T copied_string = 0;
 
-            KeStackAttachProcess(
-                request_process,
-                &apc_state
-            );
-
-
-            __try
-            {
-                ProbeForWrite(
-                    dumped_address,
-                    allocation_size,
-                    sizeof(UCHAR)
-                );
-
-
-                RtlCopyMemory(
-                    dumped_address,
+            NTSTATUS copy_status =
+                MmCopyVirtualMemory(
+                    PsGetCurrentProcess(),
                     string_data,
-                    string_size
+                    request_process,
+                    dumped_address,
+                    string_size,
+                    KernelMode,
+                    &copied_string
                 );
 
-
-                //
-                // Allocation from Ex/Zw is already zeroed,
-                // but explicitly terminate the copied string.
-                //
-
-                if (
-                    encoding ==
-                    ReadStringUnicode
-                    )
-                {
-                    *reinterpret_cast<WCHAR*>(
-                        reinterpret_cast<PUCHAR>(
-                            dumped_address
-                        ) +
-                        string_size
-                    ) = L'\0';
-                }
-                else
-                {
-                    *reinterpret_cast<CHAR*>(
-                        reinterpret_cast<PUCHAR>(
-                            dumped_address
-                        ) +
-                        string_size
-                    ) = '\0';
-                }
-
-
-                success =
-                    TRUE;
-            }
-            __except (
-                EXCEPTION_EXECUTE_HANDLER
-                )
+            if (NT_SUCCESS(copy_status) && copied_string == string_size)
             {
-                success =
-                    FALSE;
+                WCHAR terminator = L'\0';
+
+                SIZE_T copied_terminator = 0;
+
+                copy_status =
+                    MmCopyVirtualMemory(
+                        PsGetCurrentProcess(),
+                        &terminator,
+                        request_process,
+                        reinterpret_cast<PUCHAR>(dumped_address) + string_size,
+                        terminator_size,
+                        KernelMode,
+                        &copied_terminator
+                    );
+
+                if (NT_SUCCESS(copy_status) && copied_terminator == terminator_size)
+                {
+                    success = TRUE;
+                }
             }
-
-
-            KeUnstackDetachProcess(
-                &apc_state
-            );
 
 
             ObDereferenceObject(
@@ -5814,102 +6188,50 @@ namespace helper
                     FALSE;
 
 
-                KAPC_STATE apc_state = {};
+                //
+                // MmCopyVirtualMemory instead of attach + ProbeForRead +
+                // RtlCopyMemory (no exception directory in the mapped
+                // driver).
+                //
 
+                SIZE_T copied_node = 0;
 
-                KeStackAttachProcess(
-                    request_process,
-                    &apc_state
-                );
-
-
-                __try
-                {
-                    ProbeForRead(
+                NTSTATUS copy_status =
+                    MmCopyVirtualMemory(
+                        request_process,
                         current_address,
-                        sizeof(
-                            helper::linkedlist::
-                            LINKED_LIST_NODE
-                            ),
-                        __alignof(
-                            helper::linkedlist::
-                            LINKED_LIST_NODE
-                            )
-                    );
-
-
-                    RtlCopyMemory(
+                        PsGetCurrentProcess(),
                         &node,
-                        current_address,
-                        sizeof(node)
+                        sizeof(node),
+                        KernelMode,
+                        &copied_node
                     );
 
-
-                    if (
-                        node.Signature !=
-                        helper::linkedlist::
-                        LINKED_LIST_SIGNATURE
-                        )
-                    {
-                        __leave;
-                    }
-
-
-                    if (
-                        node.Previous !=
-                        expected_previous
-                        )
-                    {
-                        __leave;
-                    }
-
-
-                    if (
-                        node.Data ==
-                        nullptr
-                        )
-                    {
-                        __leave;
-                    }
-
-
-                    ProbeForRead(
-                        node.Data,
-                        sizeof(
-                            helper::read::process::
-                            READ_STRING_INFORMATION
-                            ),
-                        __alignof(
-                            helper::read::process::
-                            READ_STRING_INFORMATION
-                            )
-                    );
-
-
-                    RtlCopyMemory(
-                        &string_information,
-                        node.Data,
-                        sizeof(
-                            string_information
-                            )
-                    );
-
-
-                    read_success =
-                        TRUE;
-                }
-                __except (
-                    EXCEPTION_EXECUTE_HANDLER
-                    )
+                if (NT_SUCCESS(copy_status) &&
+                    copied_node == sizeof(node) &&
+                    node.Signature == helper::linkedlist::LINKED_LIST_SIGNATURE &&
+                    node.Previous == expected_previous &&
+                    node.Data != nullptr)
                 {
-                    read_success =
-                        FALSE;
+                    SIZE_T copied_information = 0;
+
+                    copy_status =
+                        MmCopyVirtualMemory(
+                            request_process,
+                            node.Data,
+                            PsGetCurrentProcess(),
+                            &string_information,
+                            sizeof(string_information),
+                            KernelMode,
+                            &copied_information
+                        );
+
+                    if (NT_SUCCESS(copy_status) &&
+                        copied_information == sizeof(string_information))
+                    {
+                        read_success = TRUE;
+                    }
                 }
-
-
-                KeUnstackDetachProcess(
-                    &apc_state
-                );
 
 
                 if (!read_success)
@@ -6900,6 +7222,7 @@ namespace helper
         // ============================================================
 
         inline NTSTATUS CopyTargetUnicodeString(
+            _In_ PEPROCESS target_process,
             _In_ const UNICODE_STRING* source,
 
             _Out_writes_(destination_count)
@@ -6982,36 +7305,29 @@ namespace helper
             }
 
 
-            __try
-            {
-                ProbeForRead(
+            SIZE_T copied = 0;
+
+            NTSTATUS copy_status =
+                MmCopyVirtualMemory(
+                    target_process,
                     source->Buffer,
-
-                    copy_size,
-
-                    sizeof(WCHAR)
-                );
-
-
-                RtlCopyMemory(
+                    PsGetCurrentProcess(),
                     destination,
-
-                    source->Buffer,
-
-                    copy_size
+                    copy_size,
+                    KernelMode,
+                    &copied
                 );
 
-
-                destination[
-                    character_count
-                ] = L'\0';
-            }
-            __except (
-                EXCEPTION_EXECUTE_HANDLER
-                )
+            if (!NT_SUCCESS(copy_status) || copied != copy_size)
             {
-                return GetExceptionCode();
+                destination[0] = L'\0';
+                return NT_SUCCESS(copy_status) ? STATUS_PARTIAL_COPY : copy_status;
             }
+
+
+            destination[
+                character_count
+            ] = L'\0';
 
 
             return STATUS_SUCCESS;
@@ -7025,6 +7341,7 @@ namespace helper
         // ============================================================
 
         inline NTSTATUS QueryImagePeHeader(
+            _In_ PEPROCESS target_process,
             _In_ PVOID image_base,
 
             _Out_ PSIZE_T image_size,
@@ -7069,211 +7386,166 @@ namespace helper
             }
 
 
-            __try
-            {
-                //
-                // ====================================================
-                // DOS Header
-                // ====================================================
-                //
+            HELPER_IMAGE_DOS_HEADER dos_header = {};
 
-                ProbeForRead(
+            SIZE_T copied = 0;
+
+            NTSTATUS status =
+                MmCopyVirtualMemory(
+                    target_process,
                     image_base,
-
-                    sizeof(
-                        HELPER_IMAGE_DOS_HEADER
-                        ),
-
-                    1
+                    PsGetCurrentProcess(),
+                    &dos_header,
+                    sizeof(dos_header),
+                    KernelMode,
+                    &copied
                 );
 
-
-                auto dos_header =
-                    reinterpret_cast<
-                    PHELPER_IMAGE_DOS_HEADER
-                    >(
-                        image_base
-                        );
+            if (!NT_SUCCESS(status) || copied != sizeof(dos_header))
+            {
+                return NT_SUCCESS(status) ? STATUS_PARTIAL_COPY : status;
+            }
 
 
-                if (
-                    dos_header->e_magic !=
-                    HELPER_IMAGE_DOS_SIGNATURE
-                    )
-                {
-                    return STATUS_INVALID_IMAGE_FORMAT;
-                }
+            if (
+                dos_header.e_magic !=
+                HELPER_IMAGE_DOS_SIGNATURE
+                )
+            {
+                return STATUS_INVALID_IMAGE_FORMAT;
+            }
 
 
-                if (
-                    dos_header->e_lfanew <= 0
-                    )
-                {
-                    return STATUS_INVALID_IMAGE_FORMAT;
-                }
+            if (
+                dos_header.e_lfanew <= 0
+                )
+            {
+                return STATUS_INVALID_IMAGE_FORMAT;
+            }
 
 
-                //
-                // ====================================================
-                // NT Header address
-                // ====================================================
-                //
-
-                const ULONG_PTR base =
-                    reinterpret_cast<
-                    ULONG_PTR
-                    >(
-                        image_base
-                        );
+            const ULONG_PTR base =
+                reinterpret_cast<
+                ULONG_PTR
+                >(
+                    image_base
+                    );
 
 
-                const ULONG_PTR nt_offset =
-                    static_cast<
-                    ULONG_PTR
-                    >(
-                        dos_header->e_lfanew
-                        );
+            const ULONG_PTR nt_offset =
+                static_cast<
+                ULONG_PTR
+                >(
+                    dos_header.e_lfanew
+                    );
 
 
-                if (
-                    nt_offset >
-                    MAXULONG_PTR - base
-                    )
-                {
-                    return STATUS_INTEGER_OVERFLOW;
-                }
+            if (
+                nt_offset >
+                MAXULONG_PTR - base
+                )
+            {
+                return STATUS_INTEGER_OVERFLOW;
+            }
 
 
-                const ULONG_PTR nt_address =
-                    base +
-                    nt_offset;
+            const ULONG_PTR nt_address =
+                base +
+                nt_offset;
 
 
-                auto nt_headers =
-                    reinterpret_cast<
-                    PHELPER_IMAGE_NT_HEADERS64
-                    >(
-                        nt_address
-                        );
+            auto nt_headers =
+                reinterpret_cast<
+                PHELPER_IMAGE_NT_HEADERS64
+                >(
+                    nt_address
+                    );
 
 
-                if (
-                    !IsUserRange(
-                        nt_headers,
-
-                        sizeof(
-                            HELPER_IMAGE_NT_HEADERS64
-                            )
-                    )
-                    )
-                {
-                    return STATUS_ACCESS_VIOLATION;
-                }
-
-
-                ProbeForRead(
+            if (
+                !IsUserRange(
                     nt_headers,
 
                     sizeof(
                         HELPER_IMAGE_NT_HEADERS64
-                        ),
-
-                    1
-                );
-
-
-                //
-                // ====================================================
-                // PE Signature
-                // ====================================================
-                //
-
-                if (
-                    nt_headers->Signature !=
-                    HELPER_IMAGE_NT_SIGNATURE
+                        )
                     )
-                {
-                    return STATUS_INVALID_IMAGE_FORMAT;
-                }
-
-
-                //
-                // ====================================================
-                // Optional Header Magic
-                // ====================================================
-                //
-
-                if (
-                    nt_headers
-                    ->OptionalHeader
-                    .Magic !=
-                    HELPER_IMAGE_NT_OPTIONAL_HDR64_MAGIC
-                    )
-                {
-                    return STATUS_INVALID_IMAGE_FORMAT;
-                }
-
-
-                //
-                // ====================================================
-                // Sanity checks
-                // ====================================================
-                //
-
-                if (
-                    nt_headers
-                    ->OptionalHeader
-                    .SizeOfImage == 0
-                    )
-                {
-                    return STATUS_INVALID_IMAGE_FORMAT;
-                }
-
-
-                if (
-                    nt_headers
-                    ->FileHeader
-                    .NumberOfSections == 0
-                    )
-                {
-                    return STATUS_INVALID_IMAGE_FORMAT;
-                }
-
-
-                //
-                // ====================================================
-                // Result
-                // ====================================================
-                //
-
-                *image_size =
-                    static_cast<SIZE_T>(
-                        nt_headers
-                        ->OptionalHeader
-                        .SizeOfImage
-                        );
-
-
-                *time_date_stamp =
-                    nt_headers
-                    ->FileHeader
-                    .TimeDateStamp;
-
-
-                *check_sum =
-                    nt_headers
-                    ->OptionalHeader
-                    .CheckSum;
-
-
-                return STATUS_SUCCESS;
-            }
-            __except (
-                EXCEPTION_EXECUTE_HANDLER
                 )
             {
-                return GetExceptionCode();
+                return STATUS_ACCESS_VIOLATION;
             }
+
+
+            HELPER_IMAGE_NT_HEADERS64 nt_view = {};
+
+            copied = 0;
+
+            status =
+                MmCopyVirtualMemory(
+                    target_process,
+                    nt_headers,
+                    PsGetCurrentProcess(),
+                    &nt_view,
+                    sizeof(nt_view),
+                    KernelMode,
+                    &copied
+                );
+
+            if (!NT_SUCCESS(status) || copied != sizeof(nt_view))
+            {
+                return NT_SUCCESS(status) ? STATUS_PARTIAL_COPY : status;
+            }
+
+
+            if (
+                nt_view.Signature !=
+                HELPER_IMAGE_NT_SIGNATURE
+                )
+            {
+                return STATUS_INVALID_IMAGE_FORMAT;
+            }
+
+
+            if (
+                nt_view.OptionalHeader.Magic !=
+                HELPER_IMAGE_NT_OPTIONAL_HDR64_MAGIC
+                )
+            {
+                return STATUS_INVALID_IMAGE_FORMAT;
+            }
+
+
+            if (
+                nt_view.OptionalHeader.SizeOfImage == 0
+                )
+            {
+                return STATUS_INVALID_IMAGE_FORMAT;
+            }
+
+
+            if (
+                nt_view.FileHeader.NumberOfSections == 0
+                )
+            {
+                return STATUS_INVALID_IMAGE_FORMAT;
+            }
+
+
+            *image_size =
+                static_cast<SIZE_T>(
+                    nt_view.OptionalHeader.SizeOfImage
+                    );
+
+
+            *time_date_stamp =
+                nt_view.FileHeader.TimeDateStamp;
+
+
+            *check_sum =
+                nt_view.OptionalHeader.CheckSum;
+
+
+            return STATUS_SUCCESS;
         }
 
 
@@ -7923,388 +8195,270 @@ namespace helper
             }
 
 
-            KAPC_STATE apc_state{};
-
-
-            KeStackAttachProcess(
-                target_process,
-                &apc_state
-            );
-
-
             NTSTATUS status =
                 STATUS_SUCCESS;
 
+            //
+            // The driver is manually mapped (no registered exception
+            // directory), so target memory is read with MmCopyVirtualMemory
+            // instead of attached direct dereferences.
+            //
 
-            __try
+            HELPER_PEB_VIEW64 peb_view = {};
+
+            SIZE_T copied = 0;
+
+            status =
+                MmCopyVirtualMemory(
+                    target_process,
+                    peb,
+                    PsGetCurrentProcess(),
+                    &peb_view,
+                    sizeof(peb_view),
+                    KernelMode,
+                    &copied
+                );
+
+            if (!NT_SUCCESS(status) || copied != sizeof(peb_view))
             {
-                auto peb_view =
-                    reinterpret_cast<
-                    PHELPER_PEB_VIEW64
-                    >(
-                        peb
-                        );
+                return NT_SUCCESS(status) ? STATUS_PARTIAL_COPY : status;
+            }
 
+            PHELPER_PEB_LDR_DATA_VIEW64 ldr =
+                peb_view.Ldr;
 
-                if (
-                    !IsUserRange(
-                        peb_view,
-                        sizeof(
-                            HELPER_PEB_VIEW64
-                            )
-                    )
-                    )
-                {
-                    status =
-                        STATUS_ACCESS_VIOLATION;
+            if (ldr == nullptr)
+            {
+                return STATUS_NOT_FOUND;
+            }
 
-                    __leave;
-                }
+            if (!IsUserRange(ldr, sizeof(HELPER_PEB_LDR_DATA_VIEW64)))
+            {
+                return STATUS_ACCESS_VIOLATION;
+            }
 
+            HELPER_PEB_LDR_DATA_VIEW64 ldr_view = {};
 
-                ProbeForRead(
-                    peb_view,
+            copied = 0;
 
-                    sizeof(
-                        HELPER_PEB_VIEW64
-                        ),
-
-                    sizeof(PVOID)
-                );
-
-
-                auto ldr =
-                    peb_view->Ldr;
-
-
-                if (
-                    ldr == nullptr
-                    )
-                {
-                    status =
-                        STATUS_NOT_FOUND;
-
-                    __leave;
-                }
-
-
-                if (
-                    !IsUserRange(
-                        ldr,
-                        sizeof(
-                            HELPER_PEB_LDR_DATA_VIEW64
-                            )
-                    )
-                    )
-                {
-                    status =
-                        STATUS_ACCESS_VIOLATION;
-
-                    __leave;
-                }
-
-
-                ProbeForRead(
+            status =
+                MmCopyVirtualMemory(
+                    target_process,
                     ldr,
-
-                    sizeof(
-                        HELPER_PEB_LDR_DATA_VIEW64
-                        ),
-
-                    sizeof(PVOID)
+                    PsGetCurrentProcess(),
+                    &ldr_view,
+                    sizeof(ldr_view),
+                    KernelMode,
+                    &copied
                 );
 
+            if (!NT_SUCCESS(status) || copied != sizeof(ldr_view))
+            {
+                return NT_SUCCESS(status) ? STATUS_PARTIAL_COPY : status;
+            }
 
-                PLIST_ENTRY list_head =
-                    &ldr->InMemoryOrderModuleList;
+            PLIST_ENTRY list_head =
+                &ldr->InMemoryOrderModuleList;
 
+            PLIST_ENTRY current =
+                ldr_view.InMemoryOrderModuleList.Flink;
 
-                PLIST_ENTRY current =
-                    ldr
-                    ->InMemoryOrderModuleList
-                    .Flink;
+            ULONG module_index = 0;
 
-
-                ULONG module_index =
-                    0;
-
-
-                while (
-                    current != nullptr &&
-                    current != list_head &&
-                    module_index <
-                    MAX_PROCESS_MODULE_COUNT
-                    )
+            while (
+                current != nullptr &&
+                current != list_head &&
+                module_index < MAX_PROCESS_MODULE_COUNT
+                )
+            {
+                if (!IsUserRange(current, sizeof(LIST_ENTRY)))
                 {
-                    if (
-                        !IsUserRange(
-                            current,
-                            sizeof(
-                                LIST_ENTRY
-                                )
-                        )
-                        )
-                    {
-                        status =
-                            STATUS_DATA_ERROR;
+                    status = STATUS_DATA_ERROR;
+                    break;
+                }
 
-                        break;
-                    }
+                LIST_ENTRY links = {};
 
+                copied = 0;
 
-                    ProbeForRead(
+                status =
+                    MmCopyVirtualMemory(
+                        target_process,
+                        current,
+                        PsGetCurrentProcess(),
+                        &links,
+                        sizeof(links),
+                        KernelMode,
+                        &copied
+                    );
+
+                if (!NT_SUCCESS(status) || copied != sizeof(links))
+                {
+                    status = NT_SUCCESS(status) ? STATUS_PARTIAL_COPY : status;
+                    break;
+                }
+
+                auto loader_entry =
+                    CONTAINING_RECORD(
                         current,
 
-                        sizeof(
-                            LIST_ENTRY
-                            ),
+                        HELPER_LDR_DATA_TABLE_ENTRY_VIEW64,
 
-                        sizeof(PVOID)
+                        InMemoryOrderLinks
                     );
 
-
-                    auto loader_entry =
-                        CONTAINING_RECORD(
-                            current,
-
-                            HELPER_LDR_DATA_TABLE_ENTRY_VIEW64,
-
-                            InMemoryOrderLinks
-                        );
-
-
-                    if (
-                        !IsUserRange(
-                            loader_entry,
-                            sizeof(
-                                HELPER_LDR_DATA_TABLE_ENTRY_VIEW64
-                                )
-                        )
-                        )
-                    {
-                        status =
-                            STATUS_DATA_ERROR;
-
-                        break;
-                    }
-
-
-                    ProbeForRead(
-                        loader_entry,
-
-                        sizeof(
-                            HELPER_LDR_DATA_TABLE_ENTRY_VIEW64
-                            ),
-
-                        sizeof(PVOID)
-                    );
-
-
-                    const LIST_ENTRY links =
-                        loader_entry
-                        ->InMemoryOrderLinks;
-
-
-                    const PVOID dll_base =
-                        loader_entry->DllBase;
-
-
-                    const UNICODE_STRING full_name =
-                        loader_entry->FullDllName;
-
-
-                    //
-                    // Move current before allocating/copying.
-                    //
-                    current =
-                        links.Flink;
-
-
-                    if (
-                        dll_base == nullptr
-                        )
-                    {
-                        ++module_index;
-
-                        continue;
-                    }
-
-
-                    auto module =
-                        reinterpret_cast<
-                        PPROCESS_MODULE_SNAPSHOT_ENTRY
-                        >(
-                            helper::allocate::kernelmode::
-                            AllocateKernelMemory(
-                                sizeof(
-                                    PROCESS_MODULE_SNAPSHOT_ENTRY
-                                    )
-                            )
-                            );
-
-
-                    if (
-                        module == nullptr
-                        )
-                    {
-                        status =
-                            STATUS_INSUFFICIENT_RESOURCES;
-
-                        break;
-                    }
-
-
-                    RtlZeroMemory(
-                        module,
-                        sizeof(*module)
-                    );
-
-
-                    module->DllBase =
-                        dll_base;
-
-
-                    module->IsMainImage =
-                        (
-                            module_index == 0
-                            );
-
-
-                    //
-                    // ------------------------------------------------
-                    // Full path
-                    // ------------------------------------------------
-                    //
-
-                    NTSTATUS string_status =
-                        CopyTargetUnicodeString(
-                            &full_name,
-
-                            module->FullDllName,
-
-                            MEMORY_IMAGE_PATH_LENGTH
-                        );
-
-
-                    if (
-                        !NT_SUCCESS(
-                            string_status
-                        )
-                        )
-                    {
-                        module
-                            ->FullDllName[0] =
-                            L'\0';
-                    }
-
-
-                    //
-                    // ------------------------------------------------
-                    // Base name
-                    // ------------------------------------------------
-                    //
-
-                    ExtractBaseName(
-                        module->FullDllName,
-
-                        MEMORY_IMAGE_PATH_LENGTH,
-
-                        module->BaseDllName,
-
-                        MEMORY_IMAGE_NAME_LENGTH
-                    );
-
-
-                    //
-                    // ------------------------------------------------
-                    // PE Header
-                    // ------------------------------------------------
-                    //
-
-                    SIZE_T image_size =
-                        0;
-
-
-                    ULONG timestamp =
-                        0;
-
-
-                    ULONG checksum =
-                        0;
-
-
-                    NTSTATUS pe_status =
-                        QueryImagePeHeader(
-                            dll_base,
-
-                            &image_size,
-
-                            &timestamp,
-
-                            &checksum
-                        );
-
-
-                    if (
-                        NT_SUCCESS(
-                            pe_status
-                        )
-                        )
-                    {
-                        module
-                            ->HasPeHeaderInformation =
-                            TRUE;
-
-
-                        module->SizeOfImage =
-                            image_size;
-
-
-                        module->TimeDateStamp =
-                            timestamp;
-
-
-                        module->CheckSum =
-                            checksum;
-                    }
-
-
-                    InsertTailList(
-                        module_list,
-                        &module->ListEntry
-                    );
-
-
-                    ++module_index;
+                if (!IsUserRange(loader_entry, sizeof(HELPER_LDR_DATA_TABLE_ENTRY_VIEW64)))
+                {
+                    status = STATUS_DATA_ERROR;
+                    break;
                 }
 
+                HELPER_LDR_DATA_TABLE_ENTRY_VIEW64 entry_view = {};
 
-                //
-                // Hit safety limit.
-                //
-                if (
-                    module_index >=
-                    MAX_PROCESS_MODULE_COUNT &&
-                    current != list_head
-                    )
+                copied = 0;
+
+                status =
+                    MmCopyVirtualMemory(
+                        target_process,
+                        loader_entry,
+                        PsGetCurrentProcess(),
+                        &entry_view,
+                        sizeof(entry_view),
+                        KernelMode,
+                        &copied
+                    );
+
+                if (!NT_SUCCESS(status) || copied != sizeof(entry_view))
+                {
+                    status = NT_SUCCESS(status) ? STATUS_PARTIAL_COPY : status;
+                    break;
+                }
+
+                const PVOID dll_base =
+                    entry_view.DllBase;
+
+                const UNICODE_STRING full_name =
+                    entry_view.FullDllName;
+
+                current =
+                    links.Flink;
+
+                if (dll_base == nullptr)
+                {
+                    ++module_index;
+
+                    continue;
+                }
+
+                auto module =
+                    reinterpret_cast<
+                    PPROCESS_MODULE_SNAPSHOT_ENTRY
+                    >(
+                        helper::allocate::kernelmode::
+                        AllocateKernelMemory(
+                            sizeof(
+                                PROCESS_MODULE_SNAPSHOT_ENTRY
+                                )
+                            )
+                        );
+
+                if (module == nullptr)
                 {
                     status =
-                        STATUS_BUFFER_OVERFLOW;
+                        STATUS_INSUFFICIENT_RESOURCES;
+
+                    break;
                 }
+
+                RtlZeroMemory(
+                    module,
+                    sizeof(*module)
+                );
+
+                module->DllBase =
+                    dll_base;
+
+                module->IsMainImage =
+                    (
+                        module_index == 0
+                        );
+
+                //
+                // Full path
+                //
+
+                NTSTATUS string_status =
+                    CopyTargetUnicodeString(
+                        target_process,
+                        &full_name,
+                        module->FullDllName,
+                        MEMORY_IMAGE_PATH_LENGTH
+                    );
+
+                if (!NT_SUCCESS(string_status))
+                {
+                    module->FullDllName[0] = L'\0';
+                }
+
+                //
+                // Base name
+                //
+
+                ExtractBaseName(
+                    module->FullDllName,
+                    MEMORY_IMAGE_PATH_LENGTH,
+                    module->BaseDllName,
+                    MEMORY_IMAGE_NAME_LENGTH
+                );
+
+                //
+                // PE Header
+                //
+
+                SIZE_T image_size = 0;
+
+                ULONG timestamp = 0;
+
+                ULONG checksum = 0;
+
+                NTSTATUS pe_status =
+                    QueryImagePeHeader(
+                        target_process,
+                        dll_base,
+                        &image_size,
+                        &timestamp,
+                        &checksum
+                    );
+
+                if (NT_SUCCESS(pe_status))
+                {
+                    module->HasPeHeaderInformation = TRUE;
+                    module->SizeOfImage = image_size;
+                    module->TimeDateStamp = timestamp;
+                    module->CheckSum = checksum;
+                }
+
+                InsertTailList(
+                    module_list,
+                    &module->ListEntry
+                );
+
+                ++module_index;
             }
-            __except (
-                EXCEPTION_EXECUTE_HANDLER
+
+            //
+            // Hit safety limit.
+            //
+
+            if (
+                module_index >=
+                MAX_PROCESS_MODULE_COUNT &&
+                current != list_head
                 )
             {
                 status =
-                    GetExceptionCode();
+                    STATUS_BUFFER_OVERFLOW;
             }
-
-
-            KeUnstackDetachProcess(
-                &apc_state
-            );
-
 
             return status;
         }

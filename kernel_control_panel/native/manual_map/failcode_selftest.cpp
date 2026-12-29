@@ -436,7 +436,7 @@ static void PreProtectTests() {
         Require(std::strstr(diagnostic, MkmStatusName(status)), "unavailable snapshot reports exact independent query status");
         failure = "section_protect"; ULONGLONG base = 0, entry = 0; ULONG code = 0;
         std::memset(diagnostic, 0, sizeof(diagnostic)); ddi_events.clear(); query_calls = protect_calls = 0;
-        const auto mapped = MkmMapDll(&caller, 123, L"x", &base, &entry, &code, diagnostic);
+        const auto mapped = MkmMapDll(&caller, 123, L"x", FALSE, &base, &entry, &code, diagnostic);
         Require(mapped == STATUS_ACCESS_DENIED && code == MKM_FAIL_PROTECT_SECTION && !base && !entry,
             "failed diagnostic queries preserve protection error 119 and original ACCESS_DENIED");
         RequirePreProtectOrder();
@@ -473,7 +473,7 @@ static void PreProtectTests() {
 
     for (const char* action : {"image_protect", "headers_protect", "section_protect", "stub_protect"}) {
         Reset(true); failure = action; ULONGLONG base = 0, entry = 0; ULONG code = 0;
-        const auto status = MkmMapDll(&caller, 123, L"x", &base, &entry, &code, diagnostic);
+        const auto status = MkmMapDll(&caller, 123, L"x", FALSE, &base, &entry, &code, diagnostic);
         RequirePreProtectOrder();
         const bool initial = std::strcmp(action, "image_protect") == 0 || std::strcmp(action, "stub_protect") == 0;
         Require(std::strstr(diagnostic, initial ? "Protect=PAGE_READWRITE(0x4)" : "Protect=PAGE_NOACCESS(0x1)"),
@@ -495,7 +495,7 @@ static void PreProtectTests() {
     }
     Reset(true); memory_query_status = STATUS_ACCESS_DENIED; mitigation_query_status = STATUS_INVALID_INFO_CLASS;
     protection_query_status = STATUS_NOT_SUPPORTED; ULONGLONG base = 0, entry = 0; ULONG code = 99;
-    Require(MkmMapDll(&caller, 123, L"x", &base, &entry, &code, diagnostic) == STATUS_SUCCESS && code == 0 && base && entry,
+    Require(MkmMapDll(&caller, 123, L"x", FALSE, &base, &entry, &code, diagnostic) == STATUS_SUCCESS && code == 0 && base && entry,
         "diagnostic query failures do not turn successful protection and DllMain mapping into a failure");
     RequirePreProtectOrder(); RequireDiagnostic(diagnostic, true);
     // Representative formatting fixture for the reported hello.dll failure.
@@ -545,7 +545,7 @@ static void RequestTests() {
     file.FsContext2 = PVOID(1); run(MKM_FAIL_REQUEST_FILE_HANDLE); file.FsContext2 = nullptr;
     packet.Version = 1; run(MKM_FAIL_REQUEST_VERSION);
     packet.Version = 2; run(MKM_FAIL_REQUEST_VERSION);
-    packet.Reserved = 1; run(MKM_FAIL_REQUEST_RESERVED);
+    packet.Reserved[0] = 1; run(MKM_FAIL_REQUEST_RESERVED);
     packet.ProcessId = 0; run(MKM_FAIL_REQUEST_PROCESS_ID);
     packet.failcode = 99; run(MKM_FAIL_REQUEST_OUTPUT_FIELDS);
     packet.failmessage[0] = 'x'; run(MKM_FAIL_REQUEST_OUTPUT_FIELDS);
@@ -611,7 +611,7 @@ static void MappingTests() {
     };
     for (const auto& test : cases) {
         Reset(test.entry); failure = test.action; ULONGLONG base = 0, entry = 0; ULONG code = 0;
-        auto status = MkmMapDll(&caller, 123, L"\\??\\C:\\fixture.dll", &base, &entry, &code, diagnostic);
+        auto status = MkmMapDll(&caller, 123, L"\\??\\C:\\fixture.dll", FALSE, &base, &entry, &code, diagnostic);
         if (test.code == MKM_FAIL_PROTECT_SECTION) {
             RequirePreProtectOrder();
             Require(queried_page_protections.size() == 3 && queried_page_protections[0] == PAGE_READWRITE &&
@@ -630,24 +630,24 @@ static void MappingTests() {
     }
     for (ULONG tag : {ULONG(MKM_TAG_RAW), ULONG(MKM_TAG_IMG), ULONG(MKM_TAG_META)}) {
         Reset(); pool_failure_tag = tag; ULONGLONG base, entry; ULONG code;
-        auto status = MkmMapDll(&caller, 123, L"\\??\\C:\\fixture.dll", &base, &entry, &code, diagnostic);
+        auto status = MkmMapDll(&caller, 123, L"\\??\\C:\\fixture.dll", FALSE, &base, &entry, &code, diagnostic);
         Expect(status, code, tag == MKM_TAG_RAW ? MKM_FAIL_READ_FILE_ALLOC : tag == MKM_TAG_IMG ? MKM_FAIL_LOCAL_IMAGE_ALLOC : MKM_FAIL_MAP_SECTION_METADATA_ALLOC);
     }
-    Reset(); short_read = true; ULONGLONG base, entry; ULONG code; Expect(MkmMapDll(&caller, 123, L"x", &base, &entry, &code, diagnostic), code, MKM_FAIL_READ_FILE_SHORT_READ);
-    Reset(true); wait_status = STATUS_TIMEOUT; Expect(MkmMapDll(&caller, 123, L"x", &base, &entry, &code, diagnostic), code, MKM_FAIL_DLL_MAIN_WAIT); Require(base != 0, "timeout retains image");
-    Reset(true); exit_status = 0; Expect(MkmMapDll(&caller, 123, L"x", &base, &entry, &code, diagnostic), code, MKM_FAIL_DLL_MAIN_FALSE);
-    Reset(true); exit_status = STATUS_ACCESS_VIOLATION; Expect(MkmMapDll(&caller, 123, L"x", &base, &entry, &code, diagnostic), code, MKM_FAIL_DLL_MAIN_EXIT_STATUS);
-    Reset(true); query_short = true; Expect(MkmMapDll(&caller, 123, L"x", &base, &entry, &code, diagnostic), code, MKM_FAIL_DLL_MAIN_QUERY_SIZE);
-    Reset(true); thread_mismatch = true; Expect(MkmMapDll(&caller, 123, L"x", &base, &entry, &code, diagnostic), code, MKM_FAIL_DLL_MAIN_THREAD_IDENTITY);
-    Reset(true); thread_no_handle = true; Expect(MkmMapDll(&caller, 123, L"x", &base, &entry, &code, diagnostic), code, MKM_FAIL_DLL_MAIN_THREAD_CREATE);
-    Reset(true); Require(MkmMapDll(&caller, 123, L"x", &base, &entry, &code, diagnostic) == STATUS_SUCCESS && code == 0 && base && entry, "successful DllMain map resets code");
+    Reset(); short_read = true; ULONGLONG base, entry; ULONG code; Expect(MkmMapDll(&caller, 123, L"x", FALSE, &base, &entry, &code, diagnostic), code, MKM_FAIL_READ_FILE_SHORT_READ);
+    Reset(true); wait_status = STATUS_TIMEOUT; Expect(MkmMapDll(&caller, 123, L"x", FALSE, &base, &entry, &code, diagnostic), code, MKM_FAIL_DLL_MAIN_WAIT); Require(base != 0, "timeout retains image");
+    Reset(true); exit_status = 0; Expect(MkmMapDll(&caller, 123, L"x", FALSE, &base, &entry, &code, diagnostic), code, MKM_FAIL_DLL_MAIN_FALSE);
+    Reset(true); exit_status = STATUS_ACCESS_VIOLATION; Expect(MkmMapDll(&caller, 123, L"x", FALSE, &base, &entry, &code, diagnostic), code, MKM_FAIL_DLL_MAIN_EXIT_STATUS);
+    Reset(true); query_short = true; Expect(MkmMapDll(&caller, 123, L"x", FALSE, &base, &entry, &code, diagnostic), code, MKM_FAIL_DLL_MAIN_QUERY_SIZE);
+    Reset(true); thread_mismatch = true; Expect(MkmMapDll(&caller, 123, L"x", FALSE, &base, &entry, &code, diagnostic), code, MKM_FAIL_DLL_MAIN_THREAD_IDENTITY);
+    Reset(true); thread_no_handle = true; Expect(MkmMapDll(&caller, 123, L"x", FALSE, &base, &entry, &code, diagnostic), code, MKM_FAIL_DLL_MAIN_THREAD_CREATE);
+    Reset(true); Require(MkmMapDll(&caller, 123, L"x", FALSE, &base, &entry, &code, diagnostic) == STATUS_SUCCESS && code == 0 && base && entry, "successful DllMain map resets code");
     RequireDiagnostic(diagnostic, true);
-    Reset(); g_MkmReady = false; Expect(MkmMapDll(&caller, 123, L"x", &base, &entry, &code, diagnostic), code, MKM_FAIL_MAP_NOT_READY);
-    Reset(); wow64 = true; Expect(MkmMapDll(&caller, 123, L"x", &base, &entry, &code, diagnostic), code, MKM_FAIL_MAP_UNSUPPORTED_PROCESS);
-    Reset(); failure = "remote_range"; Expect(MkmMapDll(&caller, 123, L"x", &base, &entry, &code, diagnostic), code, MKM_FAIL_MAP_REMOTE_RANGE);
-    Reset(); file_bytes.clear(); Expect(MkmMapDll(&caller, 123, L"x", &base, &entry, &code, diagnostic), code, MKM_FAIL_READ_FILE_SIZE);
+    Reset(); g_MkmReady = false; Expect(MkmMapDll(&caller, 123, L"x", FALSE, &base, &entry, &code, diagnostic), code, MKM_FAIL_MAP_NOT_READY);
+    Reset(); wow64 = true; Expect(MkmMapDll(&caller, 123, L"x", FALSE, &base, &entry, &code, diagnostic), code, MKM_FAIL_MAP_UNSUPPORTED_PROCESS);
+    Reset(); failure = "remote_range"; Expect(MkmMapDll(&caller, 123, L"x", FALSE, &base, &entry, &code, diagnostic), code, MKM_FAIL_MAP_REMOTE_RANGE);
+    Reset(); file_bytes.clear(); Expect(MkmMapDll(&caller, 123, L"x", FALSE, &base, &entry, &code, diagnostic), code, MKM_FAIL_READ_FILE_SIZE);
     Reset(); failure = "image_flush"; fail_cleanup = true;
-    const auto cleanup_status = MkmMapDll(&caller, 123, L"x", &base, &entry, &code, diagnostic);
+    const auto cleanup_status = MkmMapDll(&caller, 123, L"x", FALSE, &base, &entry, &code, diagnostic);
     Require(std::strstr(diagnostic, "Flush") && !std::strstr(diagnostic, "ZwFreeVirtualMemory"), "failed cleanup preserves original flush diagnostic");
     Require(cleanup_status == STATUS_INVALID_PARAMETER && std::strstr(diagnostic, "returned=STATUS_ACCESS_DENIED(0xC0000022)") &&
         std::strstr(diagnostic, "operation_status=STATUS_INVALID_PARAMETER(0xC000000D)"), "root API failure and final cleanup status remain distinguishable");

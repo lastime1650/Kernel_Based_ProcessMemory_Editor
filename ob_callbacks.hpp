@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 #include <ntifs.h>
 #include "ob_callbacks_protocol.h"
@@ -198,7 +198,7 @@ inline OB_PREOP_CALLBACK_STATUS NTAPI PreOperation(
     }
 
     // No handles, pool allocations, deferred work or access-mask writes in this callback.
-    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+    VENICE_LOG(DPFLTR_INFO_LEVEL,
         "[OB] PRE %s %s caller_pid=%p caller_tid=%p object_pid=%p object_tid=%p "
         "kernel=%lu desired=0x%08lX original=0x%08lX source_pid=%p destination_pid=%p\n",
         operation_name, object_name, PsGetCurrentProcessId(), PsGetCurrentThreadId(),
@@ -226,7 +226,7 @@ inline NTSTATUS RegisterLoop(OB_CALLBACK_STATUS_REQUEST& snapshot, PVOID* comple
         snapshot.FailureStage = OB_CALLBACK_STAGE_RESOLVE_ROUTINES;
         snapshot.RegistrationStatus = STATUS_PROCEDURE_NOT_FOUND;
         PublishDiagnostics(snapshot);
-        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+        VENICE_LOG(DPFLTR_ERROR_LEVEL,
             "[OB] Registration unavailable: required system routine missing\n");
         return STATUS_PROCEDURE_NOT_FOUND;
     }
@@ -265,7 +265,7 @@ inline NTSTATUS RegisterLoop(OB_CALLBACK_STATUS_REQUEST& snapshot, PVOID* comple
                 snapshot.RegistrationStatus = status;
                 for (auto& character : snapshot.LastAttemptAltitude) character = L'\0';
                 PublishDiagnostics(snapshot);
-                DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                VENICE_LOG(DPFLTR_ERROR_LEVEL,
                     "[OB] Altitude conversion failed: 0x%08lX\n", static_cast<ULONG>(status));
                 return status;
             }
@@ -293,7 +293,7 @@ inline NTSTATUS RegisterLoop(OB_CALLBACK_STATUS_REQUEST& snapshot, PVOID* comple
                 snapshot.State = OB_CALLBACK_STATE_FAILED;
                 snapshot.FailureStage = OB_CALLBACK_STAGE_REGISTER_CALLBACKS;
                 PublishDiagnostics(snapshot);
-                DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                VENICE_LOG(DPFLTR_ERROR_LEVEL,
                     "[OB] Registration failed: altitude=%ws attempts=%llu status=0x%08lX\n",
                     altitude_buffer, snapshot.RegistrationAttempts, static_cast<ULONG>(status));
                 return status;
@@ -311,7 +311,7 @@ inline NTSTATUS RegisterLoop(OB_CALLBACK_STATUS_REQUEST& snapshot, PVOID* comple
     snapshot.State = OB_CALLBACK_STATE_FAILED;
     snapshot.FailureStage = OB_CALLBACK_STAGE_ALTITUDE_EXHAUSTED;
     PublishDiagnostics(snapshot);
-    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+    VENICE_LOG(DPFLTR_ERROR_LEVEL,
         "[OB] Altitude candidates exhausted: last=%ws attempts=%llu status=0x%08lX\n",
         altitude_buffer, snapshot.RegistrationAttempts, static_cast<ULONG>(STATUS_FLT_INSTANCE_ALTITUDE_COLLISION));
     return STATUS_FLT_INSTANCE_ALTITUDE_COLLISION;
