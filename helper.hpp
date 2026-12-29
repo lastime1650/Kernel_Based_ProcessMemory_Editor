@@ -3,6 +3,7 @@
 #include <ntifs.h>
 #include "utils.hpp"
 #include "log.hpp"
+#include "naming.hpp"
 
 namespace helper
 {
@@ -134,9 +135,9 @@ namespace helper
 
                 if (KeGetCurrentIrql() == PASSIVE_LEVEL)
                 {
-                    return ExAllocatePool2(POOL_FLAG_PAGED, size, 'KmHA');
+                    return ExAllocatePool2(POOL_FLAG_PAGED, size, naming::PoolTag());
                 }
-                return ExAllocatePool2(POOL_FLAG_NON_PAGED, size, 'KmHA');
+                return ExAllocatePool2(POOL_FLAG_NON_PAGED, size, naming::PoolTag());
             }
 
             // 커널 가상메모리 해제
@@ -152,7 +153,7 @@ namespace helper
 
                 ExFreePoolWithTag(
                     address,
-                    'KmHA'
+                    naming::PoolTag()
                 );
             }
         }
@@ -1140,7 +1141,8 @@ namespace helper
                 ULONG Slot;
             } HARDWARE_BREAKPOINT_REQUEST, * PHARDWARE_BREAKPOINT_REQUEST;
 
-            constexpr ULONG PoolTag = 'pBwH';
+            // 2026-12-29: pool tag is seed-derived (naming::PoolTag()) instead
+            // of a fixed constant so the pool-tag listing shows no stable tag.
             constexpr ULONG MaximumEntries = 16384;
             constexpr ULONG MaximumSystemBuffer = 64 * 1024 * 1024;
 
@@ -1154,11 +1156,11 @@ namespace helper
 
             inline PVOID Allocate(SIZE_T size)
             {
-                return size ? ExAllocatePool2(POOL_FLAG_NON_PAGED, size, PoolTag) : nullptr;
+                return size ? ExAllocatePool2(POOL_FLAG_NON_PAGED, size, naming::PoolTag()) : nullptr;
             }
             inline VOID Free(PVOID memory)
             {
-                if (memory) ExFreePoolWithTag(memory, PoolTag);
+                if (memory) ExFreePoolWithTag(memory, naming::PoolTag());
             }
             inline VOID RecordFailure(NTSTATUS& status, NTSTATUS next)
             {
@@ -1442,7 +1444,7 @@ namespace helper
             {
                 if (!b.Address || !bytes) return STATUS_INVALID_PARAMETER;
                 if (!owner) owner = PsGetCurrentProcess();
-                PVOID kernel = ExAllocatePool2(POOL_FLAG_NON_PAGED, bytes, PoolTag);
+                PVOID kernel = ExAllocatePool2(POOL_FLAG_NON_PAGED, bytes, naming::PoolTag());
                 if (!kernel) return STATUS_INSUFFICIENT_RESOURCES;
                 RtlZeroMemory(kernel, bytes);
                 SIZE_T copied = 0;
@@ -1450,7 +1452,7 @@ namespace helper
                     kernel, bytes, KernelMode, &copied);
                 if (!NT_SUCCESS(status) || copied != bytes)
                 {
-                    ExFreePoolWithTag(kernel, PoolTag);
+                    ExFreePoolWithTag(kernel, naming::PoolTag());
                     return NT_SUCCESS(status) ? STATUS_PARTIAL_COPY : status;
                 }
                 b.Owner = owner;
@@ -1472,7 +1474,7 @@ namespace helper
                         b.Address, b.Size, KernelMode, &copied);
                     if (NT_SUCCESS(status) && copied != b.Size) status = STATUS_PARTIAL_COPY;
                 }
-                if (b.Mapping) ExFreePoolWithTag(b.Mapping, PoolTag);
+                if (b.Mapping) ExFreePoolWithTag(b.Mapping, naming::PoolTag());
                 b.Owner = nullptr; b.Mapping = nullptr; b.Size = 0; b.Locked = FALSE; b.Dirty = FALSE;
                 return status;
             }
@@ -3024,7 +3026,7 @@ namespace helper
             // Reserve cleanup before launching the remote thread. Its path
             // must remain valid after the five-second IOCTL wait expires.
             auto cleanup = static_cast<DLL_CLEANUP_TASK*>(
-                ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(DLL_CLEANUP_TASK), 'KmHA'));
+                ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(DLL_CLEANUP_TASK), naming::PoolTag()));
             if (!cleanup)
             {
                 helper::allocate::usermode::FreeVirtualMemory(target_kernel_handle, target_path_buffer);
@@ -4161,7 +4163,7 @@ namespace helper
                 // NON_PAGED; a paged destination faulted at IRQL 2 and
                 // bugchecked 0xA (2026-12-29 14:25:49).
                 PUCHAR buffer = static_cast<PUCHAR>(
-                    ExAllocatePool2(POOL_FLAG_NON_PAGED, buffer_size, 'KmHA'));
+                    ExAllocatePool2(POOL_FLAG_NON_PAGED, buffer_size, naming::PoolTag()));
                 if (buffer == nullptr)
                     return nullptr;
 
@@ -4629,7 +4631,7 @@ namespace helper
                         ExAllocatePool2(
                             POOL_FLAG_NON_PAGED,
                             pattern_size,
-                            'KmHA'
+                            naming::PoolTag()
                         )
                         );
 

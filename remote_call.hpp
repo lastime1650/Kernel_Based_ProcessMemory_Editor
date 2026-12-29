@@ -216,6 +216,16 @@ namespace helper
                         break;
                     }
                 }
+                // 2026-12-29: W^X — the stub page is allocated RWX, written,
+                // then flipped to RX so no RWX private page remains in the target.
+                {
+                    PVOID protect_base = stub_base;
+                    SIZE_T protect_size = 0x1000;
+                    ULONG old_protect = 0;
+                    status = ZwProtectVirtualMemory(process_handle, &protect_base, &protect_size,
+                        PAGE_EXECUTE_READ, &old_protect);
+                    if (!NT_SUCCESS(status)) break;
+                }
                 Lock(); locked = true;
                 if (IsClosed(owner)) { status = STATUS_DELETE_PENDING; break; }
                 RECORD* slot = nullptr;

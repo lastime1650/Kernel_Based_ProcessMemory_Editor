@@ -78,6 +78,19 @@ struct MKM_IMPORT_DESC
     ULONG FirstThunk;    // RVA → IAT 슬롯 배열
 };
 
+// IMAGE_DELAY_IMPORT_DESCRIPTOR (2026-12-29: delay import support)
+struct MKM_DELAY_IMPORT_DESC
+{
+    ULONG Attributes;      // bit0 (dlattrRva): 1 = fields are RVAs, 0 = VAs
+    ULONG DllName;
+    ULONG ModuleHandle;
+    ULONG IAT;
+    ULONG INT;
+    ULONG BoundIAT;
+    ULONG UnloadIAT;
+    ULONG TimeDateStamp;
+};
+
 // IMAGE_IMPORT_BY_NAME
 struct MKM_IMPORT_BY_NAME { USHORT Hint; CHAR Name[1]; };
 
@@ -650,13 +663,11 @@ inline NTSTATUS MkmParseHeaders(
             return MkmFail(STATUS_INVALID_IMAGE_FORMAT, failcode, MKM_FAIL_HEADERS_DIRECTORY_RANGE, failmessage, "PE directory image RVA range exceeds SizeOfImage; directory_index=%lu; rva=0x%lX; size=0x%lX; image_size=0x%lX.", i, d.VirtualAddress, d.Size, image_size);
         }
     }
-    // No TLS callback/static TLS or delay-import initializer is implemented.
+    // No TLS callback/static TLS initializer is implemented.
     if (nth->OptionalHeader.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_TLS &&
         nth->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS].Size)
         return MkmFail(STATUS_NOT_SUPPORTED, failcode, MKM_FAIL_HEADERS_TLS, failmessage, "TLS directory is unsupported by this mapper; directory_rva=0x%lX; directory_size=0x%lX; TLS initialization has not been performed.", nth->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress, nth->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS].Size);
-    if (nth->OptionalHeader.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT &&
-        nth->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT].Size)
-        return MkmFail(STATUS_NOT_SUPPORTED, failcode, MKM_FAIL_HEADERS_DELAY_IMPORT, failmessage, "Delay import directory is unsupported by this mapper; directory_rva=0x%lX; directory_size=0x%lX.", nth->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT].VirtualAddress, nth->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT].Size);
+    // 2026-12-29: delay imports are resolved by MkmResolveDelayIAT (was rejected).
     auto sections = reinterpret_cast<PHELPER_IMAGE_SECTION_HEADER>(raw + sect_off);
     bool executable_entry = nth->OptionalHeader.AddressOfEntryPoint == 0;
     const ULONG first_section = (headers + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
@@ -1423,6 +1434,124 @@ iat_done:
 }
 
 // ═══════════════════════════════════════════════════════════════════════
+//  ⑤-D  Delay-import IAT 해결 (2026-12-29)
+//        IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT 디스크립터를 순회하며 INT의
+//        이름/서수를 해석해 delay IAT 슬롯에 절대 VA를 기록한다.
+//        Attributes bit0(dlattrRva)=1 이면 필드는 RVA, 0 이면 VA
+//        (선호 ImageBase 기준)이다.
+// ═══════════════════════════════════════════════════════════════════════
+
+inline NTSTATUS MkmResolveDelayIAT(
+    _In_ PEPROCESS target,
+    _In_ PUCHAR    local_img,
+    _In_ ULONG     img_sz,
+    _Inout_ ULONG* failcode, PCHAR failmessage = nullptr)
+{
+    auto* dos = reinterpret_cast<PHELPER_IMAGE_DOS_HEADER>(local_img);
+    auto* nth = reinterpret_cast<PHELPER_IMAGE_NT_HEADERS64>(local_img + dos->e_lfanew);
+
+    if (nth->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT)
+        return STATUS_SUCCESS;
+    const ULONG dir_rva = nth->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT].VirtualAddress;
+    const ULONG dir_sz  = nth->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT].Size;
+    if (!dir_rva || !dir_sz) return STATUS_SUCCESS;
+    if (dir_sz < sizeof(MKM_DELAY_IMPORT_DESC) || !MkmRvaOk(dir_rva, dir_sz, img_sz))
+        return MkmFail(STATUS_INVALID_IMAGE_FORMAT, failcode, MKM_FAIL_DELAY_DIRECTORY_RANGE, failmessage, "Delay import directory extent is invalid; delay_RVA=0x%lX; delay_size=0x%lX; image_size=0x%lX; descriptor_bytes=%llu.", dir_rva, dir_sz, img_sz, static_cast<ULONGLONG>(sizeof(MKM_DELAY_IMPORT_DESC)));
+
+    const ULONGLONG preferred = nth->OptionalHeader.ImageBase;
+    const ULONG headers_size = nth->OptionalHeader.SizeOfHeaders;
+    NTSTATUS st = STATUS_INVALID_IMAGE_FORMAT;
+
+    for (ULONG offset = 0; offset <= dir_sz - sizeof(MKM_DELAY_IMPORT_DESC);
+         offset += sizeof(MKM_DELAY_IMPORT_DESC))
+    {
+        const MKM_DELAY_IMPORT_DESC desc = *reinterpret_cast<MKM_DELAY_IMPORT_DESC*>(local_img + dir_rva + offset);
+        if (!desc.Attributes && !desc.DllName && !desc.IAT && !desc.INT && !desc.TimeDateStamp)
+        {
+            st = STATUS_SUCCESS;
+            break;
+        }
+        const bool rva_based = (desc.Attributes & 1u) != 0;
+        auto field_to_rva = [&](ULONG field) -> ULONG
+        {
+            if (rva_based) return field;
+            const ULONGLONG va = field;
+            if (va < preferred) return 0;
+            const ULONGLONG r = va - preferred;
+            return r > MAXULONG ? 0 : static_cast<ULONG>(r);
+        };
+        const ULONG name_rva = field_to_rva(desc.DllName);
+        const ULONG iat_rva  = field_to_rva(desc.IAT);
+        const ULONG int_rva  = field_to_rva(desc.INT);
+        if (!name_rva || !iat_rva || !int_rva || !MkmImageString(local_img, name_rva, img_sz, 260))
+            { st = MkmFail(STATUS_INVALID_IMAGE_FORMAT, failcode, MKM_FAIL_DELAY_DESCRIPTOR_NAME, failmessage, "Delay import descriptor name/IAT/INT pointer is zero, outside image, or unterminated; descriptor_offset=0x%lX; attributes=0x%lX; DllName=0x%lX; IAT=0x%lX; INT=0x%lX; image_size=0x%lX.", offset, desc.Attributes, desc.DllName, desc.IAT, desc.INT, img_sz); break; }
+
+        CHAR dll_name[260] = {};
+        MkmStrCopy(dll_name, reinterpret_cast<PCHAR>(local_img + name_rva), sizeof(dll_name));
+        if (!dll_name[0]) { st = MkmFail(STATUS_INVALID_IMAGE_FORMAT, failcode, MKM_FAIL_DELAY_DLL_NAME_EMPTY, failmessage, "Delay import descriptor DLL name is empty; descriptor_offset=0x%lX; DllName_RVA=0x%lX; IAT_RVA=0x%lX; INT_RVA=0x%lX.", offset, name_rva, iat_rva, int_rva); break; }
+
+        CHAR resolved[260] = {};
+        MkmStrCopy(resolved, dll_name, sizeof(resolved));
+        if (MkmIsApiSet(dll_name)) {
+            if (!MkmResolveApiSetAttached(target, dll_name, resolved, sizeof(resolved), failcode, failmessage)) {
+                st = STATUS_DLL_NOT_FOUND;
+                break;
+            }
+        }
+        PVOID mod_base = MkmFindModule(target, resolved, failcode, failmessage);
+        if (!mod_base) { st = STATUS_DLL_NOT_FOUND; break; }
+
+        if (iat_rva < headers_size || !MkmRvaOk(int_rva, sizeof(ULONGLONG), img_sz) ||
+            !MkmRvaOk(iat_rva, sizeof(ULONGLONG), img_sz))
+            { st = MkmFail(STATUS_INVALID_IMAGE_FORMAT, failcode, MKM_FAIL_DELAY_THUNK_RANGE, failmessage, "Delay import INT/IAT range is invalid or IAT overlaps PE headers; module=%.259s; INT_RVA=0x%lX; IAT_RVA=0x%lX; headers_size=0x%lX; image_size=0x%lX.", dll_name, int_rva, iat_rva, headers_size, img_sz); break; }
+
+        auto* int_thunks = reinterpret_cast<ULONGLONG*>(local_img + int_rva);
+        auto* iat = reinterpret_cast<ULONGLONG*>(local_img + iat_rva);
+        const ULONG int_count = (img_sz - int_rva) / sizeof(ULONGLONG);
+        const ULONG iat_count = (img_sz - iat_rva) / sizeof(ULONGLONG);
+        const ULONG thunk_count = int_count < iat_count ? int_count : iat_count;
+        bool terminated = false;
+        for (ULONG ti = 0; ti < thunk_count; ++ti)
+        {
+            const ULONGLONG thunk = int_thunks[ti];
+            if (!thunk) { terminated = true; break; }
+            ULONGLONG va = 0;
+            if (thunk & MKM_ORDINAL_FLAG64)
+            {
+                if (thunk & ~(MKM_ORDINAL_FLAG64 | 0xFFFFULL))
+                    { st = MkmFail(STATUS_INVALID_IMAGE_FORMAT, failcode, MKM_FAIL_DELAY_ORDINAL_BITS, failmessage, "Delay import ordinal thunk contains unsupported high bits; module=%.259s; thunk_index=%lu; thunk=0x%llX; INT_RVA=0x%lX; IAT_RVA=0x%lX.", dll_name, ti, thunk, int_rva, iat_rva); goto delay_done; }
+                st = MkmResolveExport(target, mod_base, nullptr,
+                    static_cast<USHORT>(thunk & 0xFFFF), &va, 0, failcode, failmessage);
+            }
+            else
+            {
+                if (thunk > MAXULONG)
+                    { st = MkmFail(STATUS_INVALID_IMAGE_FORMAT, failcode, MKM_FAIL_DELAY_NAME_RVA, failmessage, "Delay import named thunk cannot be represented as a 32-bit RVA; module=%.259s; thunk_index=%lu; thunk=0x%llX; INT_RVA=0x%lX.", dll_name, ti, thunk, int_rva); goto delay_done; }
+                const ULONG ibn_rva = static_cast<ULONG>(thunk);
+                if (!MkmRvaOk(ibn_rva, sizeof(USHORT) + 1, img_sz) ||
+                    !MkmImageString(local_img, ibn_rva + sizeof(USHORT), img_sz))
+                    { st = MkmFail(STATUS_INVALID_IMAGE_FORMAT, failcode, MKM_FAIL_DELAY_IMPORT_NAME, failmessage, "Delay import Hint/Name is outside image or lacks bounded NUL; module=%.259s; thunk_index=%lu; import_by_name_RVA=0x%lX; image_size=0x%lX.", dll_name, ti, ibn_rva, img_sz); goto delay_done; }
+                CHAR fname[256] = {};
+                MkmStrCopy(fname, reinterpret_cast<PCHAR>(local_img + ibn_rva + sizeof(USHORT)), sizeof(fname));
+                if (!fname[0])
+                    { st = MkmFail(STATUS_INVALID_IMAGE_FORMAT, failcode, MKM_FAIL_DELAY_SYMBOL_EMPTY, failmessage, "Delay import symbol name is empty; module=%.259s; thunk_index=%lu; import_by_name_RVA=0x%lX.", dll_name, ti, ibn_rva); goto delay_done; }
+                st = MkmResolveExport(target, mod_base, fname, 0, &va, 0, failcode, failmessage);
+            }
+            if (!NT_SUCCESS(st)) goto delay_done;
+            iat[ti] = va;   // delay IAT 슬롯에 해결된 VA 기록
+        }
+        if (!terminated)
+            { st = MkmFail(STATUS_INVALID_IMAGE_FORMAT, failcode, MKM_FAIL_DELAY_THUNK_TERMINATOR, failmessage, "Delay import thunk array has no zero terminator within both validated extents; module=%.259s; INT_RVA=0x%lX; IAT_RVA=0x%lX; INT_slots=%lu; IAT_slots=%lu.", dll_name, int_rva, iat_rva, int_count, iat_count); break; }
+        st = STATUS_INVALID_IMAGE_FORMAT;
+    }
+
+delay_done:
+    if (st != STATUS_SUCCESS)
+        MkmSetFailcode(failcode, MKM_FAIL_DELAY_DESCRIPTOR_TERMINATOR, failmessage, "Delay import descriptor directory has no all-zero terminator inside its declared extent; delay_RVA=0x%lX; delay_size=0x%lX; image_size=0x%lX; returned=%s(0x%08lX).", dir_rva, dir_sz, img_sz, MkmStatusName(st), static_cast<ULONG>(st));
+    return st;
+}
+
+// ═══════════════════════════════════════════════════════════════════════
 //  ⑥  베이스 재배치 (local image에 in-place 적용)
 // ═══════════════════════════════════════════════════════════════════════
 
@@ -2084,6 +2213,9 @@ inline NTSTATUS MkmMapDll(
 
         // ⑤  IAT 해결 (local_img에 in-place 기록)
         st = MkmResolveIAT(target, local_img, img_sz, failcode, failmessage);
+        if (!NT_SUCCESS(st)) break;
+        // ⑤-D  지연 임포트 IAT 해결 (2026-12-29)
+        st = MkmResolveDelayIAT(target, local_img, img_sz, failcode, failmessage);
         if (!NT_SUCCESS(st)) break;
 
         // ⑦  원격 메모리 할당 (⑥ 전에 실제 베이스 확정)

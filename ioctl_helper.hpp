@@ -13,6 +13,7 @@
 #include "trace.hpp"
 #include "mouse.hpp"
 #include "unload.hpp"
+#include "callbacks.hpp"
 #include "helper/process_object_layouts.h"
 #include <stddef.h>
 
@@ -4230,6 +4231,35 @@ namespace helper
                 else
                 {
                     request->ResultStatus = helper::unload::HandleRequest(request);
+                    information = sizeof(*request);
+                    status = STATUS_SUCCESS;
+                }
+            }
+
+            //
+            // ========================================================
+            // P3-1 Kernel notify-routine callback query / blinding
+            // (0x911 / 0x912)
+            // ========================================================
+            //
+            else if (ioctl_code == IOCTL_HELPER_CALLBACK_QUERY)
+            {
+                auto request = GetPacket<CALLBACK_QUERY_REQUEST>(irp, stack);
+                if (!request) status = STATUS_BUFFER_TOO_SMALL;
+                else
+                {
+                    request->ResultStatus = helper::callbacks::HandleQuery(request);
+                    information = sizeof(*request);
+                    status = STATUS_SUCCESS;
+                }
+            }
+            else if (ioctl_code == IOCTL_HELPER_CALLBACK_BLIND)
+            {
+                auto request = GetPacket<CALLBACK_BLIND_REQUEST>(irp, stack);
+                if (!request) status = STATUS_BUFFER_TOO_SMALL;
+                else
+                {
+                    request->ResultStatus = helper::callbacks::HandleBlind(request);
                     information = sizeof(*request);
                     status = STATUS_SUCCESS;
                 }

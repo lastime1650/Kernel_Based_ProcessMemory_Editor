@@ -4,6 +4,7 @@
 
 #include <ntifs.h>
 #include <stddef.h>
+#include "naming.hpp"
 
 // Not declared by the current WDK km headers (both are ntoskrnl exports).
 extern "C"
@@ -158,7 +159,7 @@ namespace helper
             if (needed)
             {
                 const ULONG bytes = needed + 64; // small slack for the size query race
-                auto list = static_cast<PDEVICE_OBJECT*>(ExAllocatePool2(POOL_FLAG_PAGED, bytes, 'DmVM'));
+                auto list = static_cast<PDEVICE_OBJECT*>(ExAllocatePool2(POOL_FLAG_PAGED, bytes, helper::naming::PoolTag()));
                 if (list)
                 {
                     ULONG count = 0;
@@ -185,7 +186,7 @@ namespace helper
                             ObDereferenceObject(d);
                         }
                     }
-                    ExFreePoolWithTag(list, 'DmVM');
+                    ExFreePoolWithTag(list, helper::naming::PoolTag());
                 }
             }
             ObDereferenceObject(mouhid);

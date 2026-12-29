@@ -73,7 +73,7 @@ class StabilityTests(unittest.TestCase):
 
     def test_seed_derivation_matches_driver_naming(self):
         device_type, function_base, path = bridge.derive_driver_names(0x92A3B4C5D6E7F801)
-        self.assertEqual((device_type, function_base, path), (0xF801, 0x945, '\\\\.\\Dv44440880'))
+        self.assertEqual((device_type, function_base, path), (0xF801, 0x945, '\\\\.\\VrkFctCfY6SU'))
         b = bridge.KernelDriverBridge.__new__(bridge.KernelDriverBridge)
         b._translate = True
         b._device_type = device_type

@@ -208,12 +208,12 @@ python native/manual_map/run_selftest.py
 
 ## 🛡️ 2026-12-29 드라이버 강화·안정성 업데이트
 
-드라이버 2.6.0.2의 공격면을 줄이고 안정성을 높이기 위한 변경이 적용되었습니다. 활성 IOCTL은 **57개**(0x800–0x826, 0x878, 0x900–0x910)이며, `0x827`·`0x828`·`0x829`(ObRegisterCallbacks)는 연결이 해제되어 `STATUS_INVALID_DEVICE_REQUEST`를 반환합니다.
+드라이버 2.6.0.2의 공격면을 줄이고 안정성을 높이기 위한 변경이 적용되었습니다. 활성 IOCTL은 **59개**(0x800–0x826, 0x878, 0x900–0x912)이며, `0x827`·`0x828`·`0x829`(ObRegisterCallbacks)는 연결이 해제되어 `STATUS_INVALID_DEVICE_REQUEST`를 반환합니다.
 
 ### 호출자 인증 · 랜덤화 · 로그
 
 - **호출자 인증 (IOCTL 0x901)** — 첫 호출자의 PID + ProcessStartKey에 세션을 바인딩하고 64-bit 토큰을 발급합니다. 다른 프로세스의 요청은 `STATUS_ACCESS_DENIED`로 거부되며, `AUTH_FLAG_RELEASE`로 해제한 뒤 재바인딩할 수 있습니다.
-- **이름·IOCTL 코드 랜덤화** — `HKLM\SOFTWARE\VeniceDriver\Seed`(REG_QWORD)에서 장치 이름(`\\.\Dv<8hex>`), 장치 타입, IOCTL 함수 번호를 파생합니다. 시드가 없으면 커널에서 생성해 기록합니다.
+- **이름·IOCTL 코드 랜덤화** — `HKLM\SOFTWARE\VeniceDriver\Seed`(REG_QWORD)에서 장치 이름(2026-12-29부터 `\\.\Dv<8hex>` 패턴 대신 12자 랜덤 영숫자 이름, 예: `\\.\VrkFctCfY6SU`), 장치 타입, IOCTL 함수 번호, 풀 태그(4자)를 파생합니다. 시드가 없으면 커널에서 생성해 기록합니다.
 - **로그 게이트 (IOCTL 0x902)** — `VENICE_LOG` 출력은 기본 꺼짐이며 Emitted/Suppressed 카운터로 확인합니다.
 
 ### 신규 커널 기능
@@ -229,6 +229,7 @@ python native/manual_map/run_selftest.py
 | 0x90C · 0x90D | 드라이버 로드 흔적(MmUnloadedDrivers) 조회 · 정리 |
 | 0x90E · 0x90F | 커널 입력 에뮬레이션 (MouClass 콜백 주입 · 진단) |
 | 0x910 | 수동 매핑 드라이버 자체 언로드 (재부팅 없이 재로드) · 로드 시 이전 인스턴스의 고아 드라이버 오브젝트 정리 |
+| 0x911 · 0x912 | 커널 알림 콜백(PspCreateProcessNotifyRoutine·PspCreateThreadNotifyRoutine·PspLoadImageNotifyRoutine) 슬롯 열거 · 블라인드/복원 |
 
 ### 안정성 · 보안 수정
 
@@ -238,6 +239,7 @@ python native/manual_map/run_selftest.py
 - `0x826 READ_PROCESS_OBJECT`: Windows 11 빌드 26300 `_EPROCESS` 크기(0x840)를 추가했습니다.
 - `0x878 ManualV4`: API-set 버전 폴백(최고 버전 매칭), APC 기반 DllMain, 매핑 흔적 옵션, 새 프로세스 로더 초기화 레이스 재시도를 추가했습니다.
 - `0x822`: 4인자(RCX/RDX/R8/R9) 트램폴린을 지원합니다.
+- 2026-12-29 P3: DriverStart/DriverSize를 매핑 이미지 base/size로 채워 드라이버 오브젝트 지문을 제거했고, 고정 풀 태그(KmHA/pBwH/CPAK/DmVM)를 시드 파생 태그로 교체했습니다. 0x878 ManualV4는 지연 임포트(DELAY_IMPORT)를 해석합니다(MkmResolveDelayIAT). 0x822 스텁 페이지는 RWX 대신 RW→RX(W^X)로 전환합니다.
 - **ObRegisterCallbacks 연결 해제** — 0x827/0x828/0x829는 이제 `STATUS_INVALID_DEVICE_REQUEST`를 반환합니다. 구현(`ob_callbacks.hpp`, `ob_callbacks_protocol.h`)은 저장소에 유지하지만 DriverEntry와 IOCTL 디스패치에서 연결하지 않습니다.
 
 > [!NOTE]
@@ -251,6 +253,7 @@ python native/manual_map/run_selftest.py
 - `0x910 SELF_UNLOAD`: 0x910 요청 → 디바이스·드라이버 오브젝트 삭제, 이미지 풀 해제 확인 → 같은 시드로 KDU `-map` 재로드(재부팅 없이) → `ro` 스테이지 통과
 - 고아 드라이버 오브젝트 정리(P2-17): `DriverEntry`에서 `\Driver\Drv<8hex>`·`IoCreateDriver` 생성(`DriverStart == NULL`) 오브젝트를 스윕 — 실패 테스트로 남은 고아 3개(`DrvCCCC0888`·`DrvCCC48880`·`DrvC4448000`)와 구 라이브 인스턴스(`DrvCCCC0008`·`DvCCCC0008`, DriverUnload 호출)를 재부팅 없이 제거, `\Driver`·`\Device`에 현재 인스턴스만 남음 확인. 0x910 언로드→재로드 사이클 2회(attempt45/46) 후 전 스테이지 `EXITCODE=0`
 - `driver_bridge.py`: 시드 파생·IOCTL 코드 변환·AUTH_REQUEST(32B) 레이아웃을 Python 3.12(WSL)에서 검증. 이 PC에는 Windows Python이 없어 패널 실연결은 live_probe의 동일 AUTH/코드 경로로 대체 검증
+- 2026-12-29 P3: -Stage cb — 0x911 kind0=11·kind1=5·kind2=3개, 0x912 blind 11→10·restore→11. -Stage delay — probe_delay.dll(version.dll DELAYLOAD) 매핑 failcode=0, DllMain의 GetFileVersionInfoSizeW 호출 성공(called=1 result=1852 error=0). 전 스테이지 EXITCODE=0, 신규 Minidump 0
 <a id="documentation"></a>
 
 ## 📚 길을 잃지 않는 소스 지도

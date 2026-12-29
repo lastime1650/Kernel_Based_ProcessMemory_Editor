@@ -656,14 +656,28 @@ def read_driver_seed() -> Optional[int]:
     return value or None
 
 
+NAME_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789"
+
+
+def derive_short_name(seed: int) -> str:
+    """12-char random-looking object name (same 32-bit LCG as naming.hpp)."""
+    h = ((seed & 0xFFFFFFFF) ^ ((seed >> 32) & 0xFFFFFFFF)) & 0xFFFFFFFF
+    h ^= h >> 16
+    chars = []
+    for i in range(16):
+        h = (h * 1664525 + 1013904223) & 0xFFFFFFFF
+        mod = 48 if i == 0 else 56
+        idx = (h >> 24) % mod
+        if i < 12:
+            chars.append(NAME_ALPHABET[idx])
+    return "".join(chars)
+
+
 def derive_driver_names(seed: int) -> Tuple[int, int, str]:
     """Return (device_type, function_base, device_path) derived from a seed."""
     device_type = 0x8000 | (seed & 0x7FFF)
     function_base = 0x800 + ((seed >> 16) % 0x601)
-    hashed = ((seed & 0xFFFFFFFF) ^ ((seed >> 32) & 0xFFFFFFFF)) & 0xFFFFFFFF
-    hashed ^= hashed >> 16
-    suffix = f"{hashed & 0xFFFFFFFF:08X}"
-    return device_type, function_base, "\\\\.\\Dv" + suffix
+    return device_type, function_base, "\\\\.\\" + derive_short_name(seed)
 
 
 # -------------------------------------------------------------

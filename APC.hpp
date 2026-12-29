@@ -85,7 +85,8 @@ extern "C" {
 // APC
 // ──────────────────────────────────────────────────────────────
 
-#define APC_POOL_TAG 'CPAK'
+// 2026-12-29: seed-derived pool tag (was fixed 'CPAK').
+#define APC_POOL_TAG (helper::naming::PoolTag())
 
 //
 // P0-4: APC pool accounting + rundown free.

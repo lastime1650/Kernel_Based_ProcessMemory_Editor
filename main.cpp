@@ -47,11 +47,13 @@ NTSTATUS DriverEntry(
     // Record driver load start time for diagnostics telemetry
     helper::diagnostics::RecordDriverStart();
 
+    // P0-2: seed-based device/driver names, pool tag and IOCTL code translation.
+    // Runs first: every later allocation uses the seed-derived pool tag.
+    helper::naming::Initialize();
+
     // Initialize request rundown, user-function call tracking and DLL cleanup
     helper::lifecycle::Initialize();
     helper::auth::Initialize();
-    // P0-2: seed-based device/driver names and IOCTL code translation
-    helper::naming::Initialize();
     // P2-11: shared-memory command channel state
     helper::channel::Initialize();
     helper::remote_call::Initialize();
@@ -95,6 +97,19 @@ NTSTATUS DriverEntry(
     }
     else
     {
+        // 2026-12-29: hide the mapped-driver fingerprint. A driver object
+        // created by IoCreateDriver has DriverStart == NULL and DriverSize == 0.
+        // Fill them with the mapped image base/size so \Driver enumeration
+        // looks like a normal driver instead of an obvious manual mapping.
+        SIZE_T own_size = 0;
+        PVOID own_base = helper::unload::FindOwnImageBase(
+            reinterpret_cast<PVOID>(&DriverEntry), &own_size);
+        if (own_base != nullptr && own_size != 0)
+        {
+            target_driver->DriverStart = own_base;
+            target_driver->DriverSize = static_cast<ULONG>(own_size);
+        }
+
         // P2-16: remember our objects so 0x910 SELF_UNLOAD can remove them.
         // Mapped = DriverEntry received no DriverObject (KDU -map path).
         helper::unload::Initialize(target_driver, g_ControlDeviceObject, DriverObject == nullptr);

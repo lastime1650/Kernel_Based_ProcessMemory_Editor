@@ -29,6 +29,8 @@ namespace helper
             ULONGLONG Seed;
             ULONG DeviceType;
             ULONG FunctionBase;
+            ULONG PoolTag;            // seed-derived pool tag (replaces fixed 'KmHA' etc.)
+            WCHAR ShortName[20];      // 12-char random-looking object name
             WCHAR DeviceName[64];
             WCHAR DosName[64];
             WCHAR DriverName[64];
@@ -125,16 +127,42 @@ namespace helper
             c.DeviceType = 0x8000UL | static_cast<ULONG>(seed & 0x7FFFULL);
             c.FunctionBase = 0x800UL + static_cast<ULONG>((seed >> 16) % 0x601ULL);
 
+            // 2026-12-29: no fixed "Dv"/"Drv" prefix any more. A 12-character
+            // random-looking alphanumeric name (first char always a letter) is
+            // derived from the seed with a 32-bit LCG; the last 4 of the 16
+            // generated characters form the pool tag used by every allocation
+            // of this driver. Clients (live_probe.ps1, driver_bridge.py,
+            // native_client) replicate the same derivation.
+            static const WCHAR alphabet[] = L"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789";
             ULONG h = static_cast<ULONG>(seed & 0xFFFFFFFFULL) ^ static_cast<ULONG>(seed >> 32);
             h ^= h >> 16;
-            static const WCHAR hex[] = L"0123456789ABCDEF";
-            WCHAR suffix[9];
-            for (int i = 0; i < 8; i++) suffix[i] = hex[(h >> (28 - i * 4)) & 0xF];
-            suffix[8] = 0;
+            WCHAR name[17];
+            for (int i = 0; i < 16; i++)
+            {
+                h = h * 1664525u + 1013904223u;
+                const ULONG idx = (h >> 24) % (i == 0 ? 48u : 56u);
+                name[i] = alphabet[idx];
+            }
+            name[16] = 0;
+            // Object name = first 12 chars; chars 12..15 form the pool tag.
+            RtlCopyMemory(c.ShortName, name, 12 * sizeof(WCHAR));
+            c.ShortName[12] = 0;
+            c.PoolTag = static_cast<ULONG>(name[12]) |
+                        (static_cast<ULONG>(name[13]) << 8) |
+                        (static_cast<ULONG>(name[14]) << 16) |
+                        (static_cast<ULONG>(name[15]) << 24);
 
-            BuildName(c.DeviceName, 64, L"\\Device\\Dv", suffix);
-            BuildName(c.DosName, 64, L"\\DosDevices\\Dv", suffix);
-            BuildName(c.DriverName, 64, L"\\Driver\\Drv", suffix);
+            BuildName(c.DeviceName, 64, L"\\Device\\", c.ShortName);
+            BuildName(c.DosName, 64, L"\\DosDevices\\", c.ShortName);
+            BuildName(c.DriverName, 64, L"\\Driver\\", c.ShortName);
+        }
+
+        // Seed-derived pool tag. Falls back to the legacy 'KmHA' before
+        // Initialize() ran (e.g. allocations during early DriverEntry).
+        inline ULONG PoolTag()
+        {
+            const ULONG tag = Config().PoolTag;
+            return tag ? tag : 0x41484D4BUL;
         }
 
         inline ULONG EncodeIoctl(ULONG original_code)

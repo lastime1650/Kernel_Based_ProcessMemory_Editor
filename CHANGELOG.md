@@ -1,4 +1,15 @@
 # 변경 기록 / Changelog / 修改记录 / Registro de cambios
+## 2026-12-29 — P3 우회 A- / 공격 A+ 업그레이드 (지문 제거 · 콜백 블라인딩 · 지연 임포트)
+
+- 이름 랜덤화 강화: `\Device\Dv<8hex>`/`\Driver\Drv<8hex>` 고정 패턴 제거. 시드에서 32-bit LCG로 12자 랜덤 영숫자 이름(첫 글자 항상 문자)을 파생하고, 나머지 4자로 풀 태그를 만든다. live_probe.ps1·driver_bridge.py·native_client도 같은 파생식으로 갱신.
+- 풀 태그 랜덤화: 'KmHA'/'pBwH'/'CPAK'/'DmVM' 고정 태그를 모두 시드 파생 태그로 교체(helper.hpp, APC.hpp, mouse.hpp, unload.hpp).
+- DRIVER_OBJECT 지문 제거: DriverEntry에서 FindOwnImageBase(&DriverEntry)로 매핑 이미지 base/size를 구해 DriverStart/DriverSize에 기록(종전 NULL/0). SweepOrphans는 이름 기반 판별로 변경(레거시 Drv<8hex>도 인식).
+- 신규 0x911 CALLBACK_QUERY / 0x912 CALLBACK_BLIND(callbacks.hpp): PspCreateProcessNotifyRoutine(nt+0xF06280)·PspCreateThreadNotifyRoutine(0xF06480)·PspLoadImageNotifyRoutine(0xF06680) 64슬롯을 MmCopyMemory로 열거하고 슬롯 하위 3비트 플래그를 마스킹해 EX_CALLBACK_ROUTINE_BLOCK(+0x00 Function)을 보고한다. 0x912는 슬롯을 InterlockedExchange64로 0으로 만들고(백업) 복원한다.
+- ManualV4 지연 임포트 지원: 헤더 검증의 delay-import 거부 제거, MkmResolveDelayIAT 추가(Attributes bit0 RVA/VA, API-set·export 재사용), 실패 코드 140–149.
+- 0x822 원격 호출 스텁 페이지 W^X: RWX 할당 → 기록 → PAGE_EXECUTE_READ 전환.
+- 활성 IOCTL 59개(0x800–0x826, 0x878, 0x900–0x912). 최종 빌드 157,696 bytes SHA256 C0BADEC6F446F73A4EC506C058C61C7A5C5AF9F30DC5E58EE0D6FB772DEE16FD, KDU attempt52. 전 스테이지 + cb + delay EXITCODE=0, 신규 Minidump 0.
+
+**English:** Removed the fixed `Dv`/`Drv` name pattern (seed-derived 12-char random name + 4-char pool tag; clients updated), replaced all fixed pool tags with the seed-derived tag, filled DriverStart/DriverSize with the mapped image base/size, added 0x911 CALLBACK_QUERY / 0x912 CALLBACK_BLIND (Psp*NotifyRoutine arrays at nt+0xF06280/0xF06480/0xF06680, 64 slots, low-3-bit flag mask, InterlockedExchange64 slot write with backup/restore), added ManualV4 delay-import resolution (MkmResolveDelayIAT, failcodes 140–149), and made the 0x822 stub page W^X (RW→RX). 59 active IOCTLs; final build SHA256 C0BADEC6…16FD; all stages + cb + delay EXITCODE=0; no new minidump.
 
 ## 2026-12-29 — Driver 2.6.0.2 강화 업데이트 (호출자 인증 · 랜덤화 · 신규 IOCTL · 안정성)
 

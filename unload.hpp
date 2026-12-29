@@ -4,6 +4,7 @@
 
 #include <ntifs.h>
 #include <stddef.h>
+#include "naming.hpp"
 
 // Not declared by the current WDK km headers (ntoskrnl export).
 extern "C"
@@ -170,7 +171,7 @@ namespace helper
         {
             if (!delay_function || !free_function) return nullptr;
             PUCHAR stub = static_cast<PUCHAR>(
-                ExAllocatePool2(POOL_FLAG_NON_PAGED_EXECUTE, PAGE_SIZE, 'KmHA'));
+                ExAllocatePool2(POOL_FLAG_NON_PAGED_EXECUTE, PAGE_SIZE, helper::naming::PoolTag()));
             if (!stub) return nullptr;
             RtlZeroMemory(stub, PAGE_SIZE);
             PUCHAR p = stub;
@@ -227,7 +228,7 @@ namespace helper
                 reinterpret_cast<PKSTART_ROUTINE>(stub), nullptr);
             if (!NT_SUCCESS(st))
             {
-                ExFreePoolWithTag(stub, 'KmHA');
+                ExFreePoolWithTag(stub, helper::naming::PoolTag());
                 return;
             }
             ZwClose(thread_handle);
@@ -252,7 +253,14 @@ namespace helper
         // ------------------------------------------------------------
         inline BOOLEAN IsOwnDriverName(_In_ const UNICODE_STRING& name)
         {
-            if (name.Length != 11 * sizeof(WCHAR) || name.Buffer == nullptr) return FALSE;
+            if (name.Buffer == nullptr) return FALSE;
+            // 2026-12-29: current seed-derived name (12 random-looking chars).
+            const auto& cfg = helper::naming::Config();
+            if (cfg.ShortName[0] != 0 && name.Length == 12 * sizeof(WCHAR) &&
+                RtlCompareMemory(name.Buffer, cfg.ShortName, 12 * sizeof(WCHAR)) == 12 * sizeof(WCHAR))
+                return TRUE;
+            // Legacy pattern Drv<8 hex> from builds before the rename.
+            if (name.Length != 11 * sizeof(WCHAR)) return FALSE;
             const WCHAR* n = name.Buffer;
             if (n[0] != L'D' || n[1] != L'r' || n[2] != L'v') return FALSE;
             for (int i = 3; i < 11; ++i)
@@ -314,11 +322,15 @@ namespace helper
                 st = ObReferenceObjectByName(&obj_name, OBJ_CASE_INSENSITIVE, nullptr, 0, *IoDriverObjectType,
                     KernelMode, nullptr, reinterpret_cast<PVOID*>(&obj));
                 if (!NT_SUCCESS(st) || obj == nullptr) continue;
-                if (obj == self || obj->DriverStart != nullptr)
+                if (obj == self)
                 {
                     ObDereferenceObject(obj);
                     continue;
                 }
+                // 2026-12-29: DriverStart is now filled with the mapped image
+                // base (fingerprint spoof), so it no longer distinguishes our
+                // mapped instances from loader drivers. The name match above
+                // is the only criterion.
                 if (obj->DeviceObject != nullptr && obj->DriverUnload != nullptr)
                     obj->DriverUnload(obj); // older live instance: remove link + device
                 if (obj->DeviceObject != nullptr)
