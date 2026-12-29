@@ -208,7 +208,7 @@ python native/manual_map/run_selftest.py
 
 ## 🛡️ 2026-12-29 드라이버 강화·안정성 업데이트
 
-드라이버 2.6.0.2의 공격면을 줄이고 안정성을 높이기 위한 변경이 적용되었습니다. 활성 IOCTL은 **59개**(0x800–0x826, 0x878, 0x900–0x912)이며, `0x827`·`0x828`·`0x829`(ObRegisterCallbacks)는 연결이 해제되어 `STATUS_INVALID_DEVICE_REQUEST`를 반환합니다.
+드라이버 2.6.0.2의 공격면을 줄이고 안정성을 높이기 위한 변경이 적용되었습니다. 활성 IOCTL은 **63개**(0x800–0x826, 0x878, 0x900–0x916)이며, `0x827`·`0x828`·`0x829`(ObRegisterCallbacks)는 연결이 해제되어 `STATUS_INVALID_DEVICE_REQUEST`를 반환합니다.
 
 ### 호출자 인증 · 랜덤화 · 로그
 
@@ -230,6 +230,8 @@ python native/manual_map/run_selftest.py
 | 0x90E · 0x90F | 커널 입력 에뮬레이션 (MouClass 콜백 주입 · 진단) |
 | 0x910 | 수동 매핑 드라이버 자체 언로드 (재부팅 없이 재로드) · 로드 시 이전 인스턴스의 고아 드라이버 오브젝트 정리 |
 | 0x911 · 0x912 | 커널 알림 콜백(PspCreateProcessNotifyRoutine·PspCreateThreadNotifyRoutine·PspLoadImageNotifyRoutine) 슬롯 열거 · 블라인드/복원 |
+| 0x913 · 0x914 | ETW-TI(Microsoft-Windows-Threat-Intelligence) 프로바이더 조회 · 블라인드/복원 (ProviderEnableInfo.IsEnabled/Level, EnableMask, GroupEnableMask) |
+| 0x915 · 0x916 | 오브젝트(핸들) 콜백 열거 · Enabled 비트 블라인드/복원 (ObTypeIndexTable 256타입, OBJECT_TYPE+0xC8 CallbackList) |
 
 ### 안정성 · 보안 수정
 
@@ -240,6 +242,7 @@ python native/manual_map/run_selftest.py
 - `0x878 ManualV4`: API-set 버전 폴백(최고 버전 매칭), APC 기반 DllMain, 매핑 흔적 옵션, 새 프로세스 로더 초기화 레이스 재시도를 추가했습니다.
 - `0x822`: 4인자(RCX/RDX/R8/R9) 트램폴린을 지원합니다.
 - 2026-12-29 P3: DriverStart/DriverSize를 매핑 이미지 base/size로 채워 드라이버 오브젝트 지문을 제거했고, 고정 풀 태그(KmHA/pBwH/CPAK/DmVM)를 시드 파생 태그로 교체했습니다. 0x878 ManualV4는 지연 임포트(DELAY_IMPORT)를 해석합니다(MkmResolveDelayIAT). 0x822 스텁 페이지는 RWX 대신 RW→RX(W^X)로 전환합니다.
+- 2026-12-29 P3-3~P3-5: **ETW-TI 블라인딩**(0x913/0x914) — EtwThreatIntProvRegHandle(RVA 0xEFFD78)→_ETW_REG_ENTRY.GuidEntry(+0x20)→_ETW_GUID_ENTRY.ProviderEnableInfo(+0x60)의 IsEnabled/Level, EnableMask/GroupEnableMask(+0x64/+0x66), GroupEntry.IsEnabled를 0으로 만들고 원본을 저장해 복원합니다(GUID 일치 검증, GuidEntry+0x298 푸시락). **오브젝트 콜백 블라인딩**(0x915/0x916) — ObTypeIndexTable(RVA 0xFC8820) 256타입을 돌며 OBJECT_TYPE.CallbackList(+0xC8)의 엔트리(+0x14 Enabled 비트, 커널은 test al,1로 검사)를 비활성화/복원합니다(엔트리 ObjectType 역참조 검증). **ManualV4 TLS + 스택 스푸핑** — TLS 콜백(AddressOfCallBacks, NULL 종료, 최대 16개)을 DllMain 전에 호출하고(스레드 경로는 스텁 루프, APC 경로는 완료 카운터 대기+20ms 정착으로 순서 보장), 스텁은 RtlAddFunctionTable로 예외 디렉터리를 등록한 뒤 RSP를 복원하고 DllMain으로 tail-jmp합니다 — DllMain의 반환 주소가 kernel32!BaseThreadInitThunk+0x17이 되어 호출 스택이 DllMain → BaseThreadInitThunk → ntdll!RtlUserThreadStart로 보입니다.
 - **ObRegisterCallbacks 연결 해제** — 0x827/0x828/0x829는 이제 `STATUS_INVALID_DEVICE_REQUEST`를 반환합니다. 구현(`ob_callbacks.hpp`, `ob_callbacks_protocol.h`)은 저장소에 유지하지만 DriverEntry와 IOCTL 디스패치에서 연결하지 않습니다.
 
 > [!NOTE]
@@ -247,13 +250,14 @@ python native/manual_map/run_selftest.py
 
 ### 로컬 검증 (2026-12-29)
 
-- `live_probe.ps1` 전 스테이지 `EXITCODE=0`: ro, rw, str, adv, adv2, mm2, mm3, mm4, apc, apc2, chan, hv, pte, trace, mouse, phys, auth, log, fix, ob
+- `live_probe.ps1` 전 스테이지 `EXITCODE=0`: ro, rw, str, adv, adv2, mm2, mm3, mm4, apc, apc2, chan, hv, pte, trace, mouse, phys, auth, log, fix, ob, cb, delay, etw, obcb, tls
 - `0x827`/`0x828`/`0x829` → Win32 err 1 (`STATUS_INVALID_DEVICE_REQUEST`) 확인
 - BSOD `0x0A`(14:25:49) 원인 경로 확인·수정 후 재발 없음
 - `0x910 SELF_UNLOAD`: 0x910 요청 → 디바이스·드라이버 오브젝트 삭제, 이미지 풀 해제 확인 → 같은 시드로 KDU `-map` 재로드(재부팅 없이) → `ro` 스테이지 통과
 - 고아 드라이버 오브젝트 정리(P2-17): `DriverEntry`에서 `\Driver\Drv<8hex>`·`IoCreateDriver` 생성(`DriverStart == NULL`) 오브젝트를 스윕 — 실패 테스트로 남은 고아 3개(`DrvCCCC0888`·`DrvCCC48880`·`DrvC4448000`)와 구 라이브 인스턴스(`DrvCCCC0008`·`DvCCCC0008`, DriverUnload 호출)를 재부팅 없이 제거, `\Driver`·`\Device`에 현재 인스턴스만 남음 확인. 0x910 언로드→재로드 사이클 2회(attempt45/46) 후 전 스테이지 `EXITCODE=0`
 - `driver_bridge.py`: 시드 파생·IOCTL 코드 변환·AUTH_REQUEST(32B) 레이아웃을 Python 3.12(WSL)에서 검증. 이 PC에는 Windows Python이 없어 패널 실연결은 live_probe의 동일 AUTH/코드 경로로 대체 검증
 - 2026-12-29 P3: -Stage cb — 0x911 kind0=11·kind1=5·kind2=3개, 0x912 blind 11→10·restore→11. -Stage delay — probe_delay.dll(version.dll DELAYLOAD) 매핑 failcode=0, DllMain의 GetFileVersionInfoSizeW 호출 성공(called=1 result=1852 error=0). 전 스테이지 EXITCODE=0, 신규 Minidump 0
+- 2026-12-29 P3-3~P3-5: -Stage etw — 0x913 IsEnabled=1 Level=255 EnableMask=1 GuidMatched=1(7C89E1F4…D344), 0x914 disable → IsEnabled=0 Level=0 EnableMask=0, restore → 1/255/1. -Stage obcb — 0x915 types=51 cbTypes=3 entries=5(Process 2·Thread 1·Desktop 2), 0x916 disable affected=5 → disabled=5, restore → enabled=5. -Stage tls — probe_tls.dll: [thread] tlsOrder=1→dllOrder=2, retAddr=kernel32!BaseThreadInitThunk+0x17(retInK32=1), RtlLookupFunctionEntry(&DllMain) 성공(RtlAddFunctionTable 등록), RtlVirtualUnwind → ntdll!RtlUserThreadStart(unwindInNtdll=1, slotRInNtdll=1), stack_spoof_ok=True; [apc] tlsOrder=1→dllOrder=2(3회 연속). 전 스테이지 EXITCODE=0, 신규 Minidump 0
 <a id="documentation"></a>
 
 ## 📚 길을 잃지 않는 소스 지도

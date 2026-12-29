@@ -14,6 +14,8 @@
 #include "mouse.hpp"
 #include "unload.hpp"
 #include "callbacks.hpp"
+#include "etw.hpp"
+#include "objcallbacks.hpp"
 #include "helper/process_object_layouts.h"
 #include <stddef.h>
 
@@ -4260,6 +4262,62 @@ namespace helper
                 else
                 {
                     request->ResultStatus = helper::callbacks::HandleBlind(request);
+                    information = sizeof(*request);
+                    status = STATUS_SUCCESS;
+                }
+            }
+
+            //
+            // ========================================================
+            // P3-3 ETW-TI provider query / blinding (0x913 / 0x914)
+            // ========================================================
+            //
+            else if (ioctl_code == IOCTL_HELPER_ETW_QUERY)
+            {
+                auto request = GetPacket<ETW_QUERY_REQUEST>(irp, stack);
+                if (!request) status = STATUS_BUFFER_TOO_SMALL;
+                else
+                {
+                    request->ResultStatus = helper::etw::HandleQuery(request);
+                    information = sizeof(*request);
+                    status = STATUS_SUCCESS;
+                }
+            }
+            else if (ioctl_code == IOCTL_HELPER_ETW_BLIND)
+            {
+                auto request = GetPacket<ETW_BLIND_REQUEST>(irp, stack);
+                if (!request) status = STATUS_BUFFER_TOO_SMALL;
+                else
+                {
+                    request->ResultStatus = helper::etw::HandleBlind(request);
+                    information = sizeof(*request);
+                    status = STATUS_SUCCESS;
+                }
+            }
+
+            //
+            // ========================================================
+            // P3-4 Object callback query / blinding (0x915 / 0x916)
+            // ========================================================
+            //
+            else if (ioctl_code == IOCTL_HELPER_OB_QUERY)
+            {
+                auto request = GetPacket<OB_QUERY_REQUEST>(irp, stack);
+                if (!request) status = STATUS_BUFFER_TOO_SMALL;
+                else
+                {
+                    request->ResultStatus = helper::objcallbacks::HandleQuery(request);
+                    information = sizeof(*request);
+                    status = STATUS_SUCCESS;
+                }
+            }
+            else if (ioctl_code == IOCTL_HELPER_OB_BLIND)
+            {
+                auto request = GetPacket<OB_BLIND_REQUEST>(irp, stack);
+                if (!request) status = STATUS_BUFFER_TOO_SMALL;
+                else
+                {
+                    request->ResultStatus = helper::objcallbacks::HandleBlind(request);
                     information = sizeof(*request);
                     status = STATUS_SUCCESS;
                 }

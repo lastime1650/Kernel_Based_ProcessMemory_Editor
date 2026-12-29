@@ -23,11 +23,15 @@
 //   ⑧  local image → 원격 VA 복사 (attach + ProbeForWrite + RtlCopyMemory)
 //   ⑨  ZwProtectVirtualMemory: 섹션 Characteristics → 페이지 보호 속성
 //   ⑩  ZwFlushInstructionCache
-//   ⑪  OnlyMapping=FALSE이면 39-byte x64 DllMain stub → 원격 스레드 →
-//       최대 5초 완료 대기; TRUE이면 진입점 호출을 생략하고 매핑 성공 반환
-//  지원 범위: 이미 로드된 의존 DLL만 해결. TLS/delay import는 거부하며,
-//  API-set v6 계약은 대상 PEB.ApiSetMap으로 해석. LDR 등록 및
-//  x64 unwind function-table 등록은 수행하지 않음.
+//   ⑪  OnlyMapping=FALSE이면 x64 stub(TLS 콜백 루프 + DllMain, 스택 스푸핑
+//       반환 주소: kernel32!BaseThreadInitThunk+0x?? → RtlExitUserThread) →
+//       원격 스레드 → 최대 5초 완료 대기; TRUE이면 진입점 호출을 생략하고
+//       매핑 성공 반환. APC 옵션(0x04)이면 기존 스레드에 TLS 콜백 → DllMain
+//       순서로 UserMode APC를 큐잉.
+//  지원 범위: 이미 로드된 의존 DLL만 해결. TLS 콜백·delay import 지원
+//  (정적 TLS 데이터 초기화는 미지원), API-set v6 계약은 대상
+//  PEB.ApiSetMap으로 해석. LDR 등록 및 x64 unwind function-table 등록은
+//  수행하지 않음.
 //
 //  통합:
 //   • ioctl_helper.hpp DeviceControlRoutineImpl 상단 (기존 rundown 보호 안):
@@ -663,10 +667,10 @@ inline NTSTATUS MkmParseHeaders(
             return MkmFail(STATUS_INVALID_IMAGE_FORMAT, failcode, MKM_FAIL_HEADERS_DIRECTORY_RANGE, failmessage, "PE directory image RVA range exceeds SizeOfImage; directory_index=%lu; rva=0x%lX; size=0x%lX; image_size=0x%lX.", i, d.VirtualAddress, d.Size, image_size);
         }
     }
-    // No TLS callback/static TLS initializer is implemented.
-    if (nth->OptionalHeader.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_TLS &&
-        nth->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS].Size)
-        return MkmFail(STATUS_NOT_SUPPORTED, failcode, MKM_FAIL_HEADERS_TLS, failmessage, "TLS directory is unsupported by this mapper; directory_rva=0x%lX; directory_size=0x%lX; TLS initialization has not been performed.", nth->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress, nth->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS].Size);
+    // P3-5 (2026-12-29): TLS callbacks are supported — the directory extent is
+    // validated by the generic directory check above and the callbacks are
+    // collected/invoked before DllMain (MkmCollectTlsCallbacks). Static TLS
+    // data (StartAddressOfRawData/AddressOfIndex) is not initialized.
     // 2026-12-29: delay imports are resolved by MkmResolveDelayIAT (was rejected).
     auto sections = reinterpret_cast<PHELPER_IMAGE_SECTION_HEADER>(raw + sect_off);
     bool executable_entry = nth->OptionalHeader.AddressOfEntryPoint == 0;
@@ -1936,20 +1940,166 @@ inline NTSTATUS MkmProtectSections(
 }
 
 // ═══════════════════════════════════════════════════════════════════════
-//  ⑪  DllMain 호출 — 39-byte x64 트램폴린 stub
+//  P3-5  TLS callbacks + stack spoofing (2026-12-29)
+//
+//  TLS: the TLS directory of the relocated local image is read; the
+//  NULL-terminated AddressOfCallBacks array is validated (every callback
+//  must lie inside the mapped image) and collected. Callbacks are invoked
+//  as callback(hModule, DLL_PROCESS_ATTACH, NULL) before DllMain.
+//
+//  Stack spoofing: kernel32!BaseThreadInitThunk is located in the target
+//  and the instruction after its call to the thread start routine
+//  ("call rax; mov ecx,eax; call RtlExitUserThread") is used as the return
+//  address of the DllMain invocation. The call stack then reads
+//      DllMain -> kernel32!BaseThreadInitThunk+0x?? -> ntdll!RtlUserThreadStart
+//  and the thread exits through RtlExitUserThread with DllMain's result.
+// ═══════════════════════════════════════════════════════════════════════
+
+#define MKM_MAX_TLS_CALLBACKS 16UL
+
+struct MKM_TLS_CALLBACKS
+{
+    ULONG Count;
+    ULONG Reserved;
+    ULONGLONG ArrayVa;   // remote VA of the NULL-terminated callback array
+    ULONGLONG Callbacks[MKM_MAX_TLS_CALLBACKS];
+};
+
+inline NTSTATUS MkmCollectTlsCallbacks(
+    _In_ PUCHAR local_img,
+    _In_ ULONG img_sz,
+    _In_ ULONGLONG remote_base,
+    _Out_ MKM_TLS_CALLBACKS* out,
+    _Inout_ ULONG* failcode, PCHAR failmessage = nullptr)
+{
+    RtlZeroMemory(out, sizeof(*out));
+    auto* dos = reinterpret_cast<PHELPER_IMAGE_DOS_HEADER>(local_img);
+    auto* nth = reinterpret_cast<PHELPER_IMAGE_NT_HEADERS64>(local_img + dos->e_lfanew);
+    if (nth->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_TLS) return STATUS_SUCCESS;
+    const ULONG tls_rva = nth->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress;
+    const ULONG tls_sz = nth->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS].Size;
+    if (!tls_rva || !tls_sz) return STATUS_SUCCESS;
+    if (tls_sz < 0x28 || !MkmRvaOk(tls_rva, tls_sz, img_sz))
+        return MkmFail(STATUS_INVALID_IMAGE_FORMAT, failcode, MKM_FAIL_HEADERS_TLS, failmessage, "TLS directory extent is invalid; tls_RVA=0x%lX; tls_size=0x%lX; image_size=0x%lX; minimum=0x28.", tls_rva, tls_sz, img_sz);
+    const ULONGLONG callbacks_va = *reinterpret_cast<const ULONGLONG*>(local_img + tls_rva + 0x18);
+    if (!callbacks_va) return STATUS_SUCCESS;
+    if (callbacks_va < remote_base || callbacks_va >= remote_base + img_sz || ((callbacks_va - remote_base) & 7))
+        return MkmFail(STATUS_INVALID_IMAGE_FORMAT, failcode, MKM_FAIL_HEADERS_TLS, failmessage, "TLS AddressOfCallBacks is outside the mapped image; callbacks_VA=0x%llX; image_base=0x%llX; image_size=0x%lX.", callbacks_va, remote_base, img_sz);
+    const ULONG callbacks_rva = static_cast<ULONG>(callbacks_va - remote_base);
+    for (ULONG i = 0; i < MKM_MAX_TLS_CALLBACKS; ++i)
+    {
+        if (!MkmRvaOk(callbacks_rva + i * 8, 8, img_sz))
+            return MkmFail(STATUS_INVALID_IMAGE_FORMAT, failcode, MKM_FAIL_HEADERS_TLS, failmessage, "TLS callback array exceeds the image; callbacks_RVA=0x%lX; index=%lu; image_size=0x%lX.", callbacks_rva, i, img_sz);
+        const ULONGLONG cb = *reinterpret_cast<const ULONGLONG*>(local_img + callbacks_rva + i * 8);
+        if (!cb) { out->ArrayVa = callbacks_va; return STATUS_SUCCESS; }
+        if (cb < remote_base || cb >= remote_base + img_sz)
+            return MkmFail(STATUS_INVALID_IMAGE_FORMAT, failcode, MKM_FAIL_HEADERS_TLS, failmessage, "TLS callback pointer is outside the mapped image; index=%lu; callback=0x%llX; image_base=0x%llX; image_size=0x%lX.", i, cb, remote_base, img_sz);
+        out->Callbacks[out->Count++] = cb;
+    }
+    return MkmFail(STATUS_INVALID_IMAGE_FORMAT, failcode, MKM_FAIL_HEADERS_TLS, failmessage, "TLS callback count exceeds the supported maximum; maximum=%lu; callbacks_RVA=0x%lX.", MKM_MAX_TLS_CALLBACKS, callbacks_rva);
+}
+
+// Resolve the spoofed return address inside kernel32!BaseThreadInitThunk.
+// Returns false when the pattern cannot be located (caller falls back to a
+// plain call without spoofing).
+inline bool MkmResolveSpoofReturn(_In_ PEPROCESS target, _Out_ ULONGLONG* spoof_ret)
+{
+    *spoof_ret = 0;
+    ULONG fc = 0;
+    PVOID k32 = MkmFindModule(target, "kernel32.dll", &fc, nullptr);
+    if (!k32) return false;
+    ULONGLONG fn = 0;
+    if (!NT_SUCCESS(MkmResolveExport(target, k32, "BaseThreadInitThunk", 0, &fn, 0, &fc, nullptr))) return false;
+    if (!fn || fn >= reinterpret_cast<ULONGLONG>(MmHighestUserAddress)) return false;
+    UCHAR code[0x80] = {};
+    if (!NT_SUCCESS(MkmReadTarget(target, reinterpret_cast<const VOID*>(fn), code, sizeof(code)))) return false;
+    for (ULONG i = 0; i + 8 <= sizeof(code); ++i)
+    {
+        // call rax (FF D0) ; mov ecx, eax (8B C8)
+        if (code[i] == 0xFF && code[i + 1] == 0xD0 && code[i + 2] == 0x8B && code[i + 3] == 0xC8)
+        {
+            *spoof_ret = fn + i + 2; // address right after "call rax"
+            return true;
+        }
+        // call rel32 (E8) ; mov ecx, eax (8B C8) — observed on 10.0.26100 kernel32
+        if (code[i] == 0xE8 && code[i + 5] == 0x8B && code[i + 6] == 0xC8)
+        {
+            *spoof_ret = fn + i + 5; // address right after "call rel32"
+            return true;
+        }
+        // call qword ptr [rip+disp32] (FF 15) ; mov ecx, eax (8B C8)
+        if (code[i] == 0xFF && code[i + 1] == 0x15 && code[i + 6] == 0x8B && code[i + 7] == 0xC8)
+        {
+            *spoof_ret = fn + i + 6; // address right after "call [rip+disp32]"
+            return true;
+        }
+    }
+    return false;
+}
+
+// Information needed by the DllMain stub for stack spoofing:
+//   SpoofRet         kernel32!BaseThreadInitThunk+0x?? (return address used for DllMain)
+//   PdataVa/Count    exception directory of the mapped image (RUNTIME_FUNCTION array)
+//   AddFunctionTable ntdll!RtlAddFunctionTable in the target (registers the table so
+//                    stack walkers can unwind through the mapped DLL)
+struct MKM_SPOOF_INFO
+{
+    ULONGLONG SpoofRet;
+    ULONGLONG PdataVa;
+    ULONG PdataCount;
+    ULONG Reserved;
+    ULONGLONG AddFunctionTable;
+};
+
+inline void MkmPrepareSpoofInfo(_In_ PEPROCESS target, _In_ PUCHAR local_img, _In_ ULONG img_sz,
+    _In_ ULONGLONG remote_base, _Out_ MKM_SPOOF_INFO* out)
+{
+    RtlZeroMemory(out, sizeof(*out));
+    MkmResolveSpoofReturn(target, &out->SpoofRet);
+    auto* dos = reinterpret_cast<PHELPER_IMAGE_DOS_HEADER>(local_img);
+    auto* nth = reinterpret_cast<PHELPER_IMAGE_NT_HEADERS64>(local_img + dos->e_lfanew);
+    if (nth->OptionalHeader.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_EXCEPTION)
+    {
+        const ULONG rva = nth->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].VirtualAddress;
+        const ULONG sz = nth->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size;
+        if (rva && sz >= 12 && MkmRvaOk(rva, sz, img_sz))
+        {
+            out->PdataVa = remote_base + rva;
+            out->PdataCount = sz / 12;
+        }
+    }
+    if (out->PdataVa)
+    {
+        ULONG fc = 0;
+        PVOID ntdll = MkmFindModule(target, "ntdll.dll", &fc, nullptr);
+        if (ntdll)
+        {
+            ULONGLONG fn = 0;
+            if (NT_SUCCESS(MkmResolveExport(target, ntdll, "RtlAddFunctionTable", 0, &fn, 0, &fc, nullptr)) &&
+                fn && fn < reinterpret_cast<ULONGLONG>(MmHighestUserAddress))
+                out->AddFunctionTable = fn;
+        }
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+//  ⑪  DllMain 호출 — TLS callbacks + DllMain stub (stack-spoofed return)
 //
 //  Stub 레이아웃 (thread entry: RSP ≡ 8 mod 16 at entry):
+//    sub rsp, 0x28
+//    [RtlAddFunctionTable] mov rcx,pdata ; mov edx,count ; mov r8,image_base ;
+//                          mov rax,RtlAddFunctionTable ; call rax
+//    [TLS loop]  mov rbx, callbacks_va ; mov rax,[rbx] ; test rax,rax ;
+//                jz done ; mov rcx,hModule ; mov edx,1 ; xor r8d,r8d ;
+//                call rax ; add rbx,8 ; jmp loop
+//    done:       mov rcx,hModule ; mov edx,1 ; xor r8d,r8d ;
+//                mov rax,DllMain
+//    [spoof]     mov r11,spoof_ret ; push r11 ; jmp rax
+//    [fallback]  call rax ; add rsp,0x28 ; ret
 //
-//   +00  48 83 EC 28       sub  rsp, 0x28       ; shadow space + 정렬
-//   +04  48 B9 [8]         mov  rcx, hModule    ; arg1 = 매핑된 베이스
-//   +0E  BA 01 00 00 00    mov  edx, 1          ; arg2 = DLL_PROCESS_ATTACH
-//   +13  45 33 C0          xor  r8d, r8d        ; arg3 = NULL
-//   +16  48 B8 [8]         mov  rax, DllMain    ; 대상 VA
-//   +20  FF D0             call rax
-//   +22  48 83 C4 28       add  rsp, 0x28
-//   +26  C3                ret
-//
-//  패치 오프셋: hModule @ +6,  DllMain @ +24
+//  With the spoofed return the thread never returns to the stub: DllMain
+//  returns into kernel32!BaseThreadInitThunk+0x?? which calls
+//  RtlExitUserThread(eax) — the normal thread-start exit path.
 // ═══════════════════════════════════════════════════════════════════════
 
 inline NTSTATUS MkmCallDllMain(
@@ -1958,6 +2108,8 @@ inline NTSTATUS MkmCallDllMain(
     _In_ HANDLE     proc_h,
     _In_ ULONGLONG  remote_base,
     _In_ ULONGLONG  dll_main_va,
+    _In_ const MKM_TLS_CALLBACKS* tls,
+    _In_ const MKM_SPOOF_INFO* spoof,
     _Out_ bool*    retain_image,
     _Inout_ ULONG* failcode, PCHAR failmessage = nullptr)
 {
@@ -1965,36 +2117,74 @@ inline NTSTATUS MkmCallDllMain(
     *retain_image = false;
     if (!g_MkmCreateThread) return MkmFail(STATUS_NOT_SUPPORTED, failcode, MKM_FAIL_DLL_MAIN_ROUTINE, failmessage, "RtlCreateUserThread routine is unavailable; target=%p; proc_h=%p; image_base=0x%llX; DllMain=0x%llX; no thread was created.", target, proc_h, remote_base, dll_main_va);
 
-    // ── stub 구성 ──────────────────────────────────────────────────
-    UCHAR stub[] = {
-        0x48, 0x83, 0xEC, 0x28,             // sub  rsp, 0x28
-        0x48, 0xB9,                          // mov  rcx, imm64   (+6)
-              0,0,0,0,0,0,0,0,
-        0xBA, 0x01, 0x00, 0x00, 0x00,       // mov  edx, 1
-        0x45, 0x33, 0xC0,                   // xor  r8d, r8d
-        0x48, 0xB8,                          // mov  rax, imm64   (+24)
-              0,0,0,0,0,0,0,0,
-        0xFF, 0xD0,                          // call rax
-        0x48, 0x83, 0xC4, 0x28,            // add  rsp, 0x28
-        0xC3                                // ret
-    };
-    static_assert(sizeof(stub) == 39, "DllMain trampoline length mismatch");
-    RtlCopyMemory(stub + 6, &remote_base, sizeof(remote_base));
-    RtlCopyMemory(stub + 24, &dll_main_va, sizeof(dll_main_va));
+    // ── stub 구성 (RtlAddFunctionTable + TLS callbacks + DllMain tail-jump) ──
+    UCHAR stub[320] = {};
+    ULONG stub_len = 0;
+    auto emit8 = [&](UCHAR b) { stub[stub_len++] = b; };
+    auto emit32 = [&](ULONG v) { RtlCopyMemory(stub + stub_len, &v, 4); stub_len += 4; };
+    auto emit64 = [&](ULONGLONG v) { RtlCopyMemory(stub + stub_len, &v, 8); stub_len += 8; };
+
+    // sub rsp, 0x28  (entry RSP ≡ 8 mod 16 -> 0 mod 16, call-ready)
+    emit8(0x48); emit8(0x83); emit8(0xEC); emit8(0x28);
+
+    if (spoof && spoof->AddFunctionTable && spoof->PdataVa && spoof->PdataCount)
+    {
+        // RtlAddFunctionTable(pdata, count, image_base): registers the mapped
+        // image's exception directory so stack walkers can unwind through it.
+        emit8(0x48); emit8(0xB9); emit64(spoof->PdataVa);           // mov rcx, pdata
+        emit8(0xBA); emit32(spoof->PdataCount);                      // mov edx, count
+        emit8(0x49); emit8(0xB8); emit64(remote_base);               // mov r8, image_base
+        emit8(0x48); emit8(0xB8); emit64(spoof->AddFunctionTable);   // mov rax, RtlAddFunctionTable
+        emit8(0xFF); emit8(0xD0);                                    // call rax
+    }
+
+    if (tls && tls->Count)
+    {
+        // mov rbx, callbacks_va
+        emit8(0x48); emit8(0xBB); emit64(tls->ArrayVa);
+        const ULONG loop_start = stub_len;
+        emit8(0x48); emit8(0x8B); emit8(0x03);              // mov rax, [rbx]
+        emit8(0x48); emit8(0x85); emit8(0xC0);              // test rax, rax
+        emit8(0x74); const ULONG jz_pos = stub_len; emit8(0); // jz done
+        emit8(0x48); emit8(0xB9); emit64(remote_base);      // mov rcx, hModule
+        emit8(0xBA); emit32(1);                              // mov edx, 1
+        emit8(0x45); emit8(0x33); emit8(0xC0);               // xor r8d, r8d
+        emit8(0xFF); emit8(0xD0);                            // call rax
+        emit8(0x48); emit8(0x83); emit8(0xC3); emit8(0x08);  // add rbx, 8
+        emit8(0xEB); const ULONG jmp_pos = stub_len; emit8(0); // jmp loop_start
+        const ULONG done_pos = stub_len;
+        stub[jz_pos] = static_cast<UCHAR>(done_pos - (jz_pos + 1));
+        stub[jmp_pos] = static_cast<UCHAR>(loop_start - (jmp_pos + 1));
+    }
+
+    // Restore RSP to the thread-entry value and tail-jump to DllMain.
+    // The thread start routine is invoked by kernel32!BaseThreadInitThunk
+    // (RtlUserThreadStart -> BaseThreadInitThunk -> start routine), so the
+    // return address already on the stack is BaseThreadInitThunk+0x17 (a
+    // legitimate module address). Jumping (not calling) keeps that frame
+    // intact: DllMain returns straight into BaseThreadInitThunk, which calls
+    // RtlExitUserThread(eax) — no stub page appears on the call stack.
+    emit8(0x48); emit8(0x83); emit8(0xC4); emit8(0x28);      // add rsp, 0x28
+    emit8(0x48); emit8(0xB9); emit64(remote_base);          // mov rcx, hModule
+    emit8(0xBA); emit32(1);                                  // mov edx, 1
+    emit8(0x45); emit8(0x33); emit8(0xC0);                   // xor r8d, r8d
+    emit8(0x48); emit8(0xB8); emit64(dll_main_va);           // mov rax, DllMain
+    emit8(0xFF); emit8(0xE0);                                // jmp rax
+    const SIZE_T stub_size = stub_len;
 
     // MapDll holds process exit synchronization for this entire operation.
     PVOID  stub_va = nullptr;
-    SIZE_T stub_sz = sizeof(stub);
+    SIZE_T stub_sz = stub_size;
     NTSTATUS st = ZwAllocateVirtualMemory(proc_h, &stub_va, 0, &stub_sz,
         MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    if (!NT_SUCCESS(st)) return MkmFail(st, failcode, MKM_FAIL_DLL_MAIN_STUB_ALLOC, failmessage, "ZwAllocateVirtualMemory(DllMain stub) failed; proc_h=%p; requested_base=NULL; zero_bits=0; requested_size=%llu; allocation_type=0x%lX; protect=PAGE_READWRITE(0x4); output_base=%p; output_size=%llu; image_base=0x%llX; DllMain=0x%llX.", proc_h, static_cast<ULONGLONG>(sizeof(stub)), static_cast<ULONG>(MEM_RESERVE | MEM_COMMIT), stub_va, static_cast<ULONGLONG>(stub_sz), remote_base, dll_main_va);
+    if (!NT_SUCCESS(st)) return MkmFail(st, failcode, MKM_FAIL_DLL_MAIN_STUB_ALLOC, failmessage, "ZwAllocateVirtualMemory(DllMain stub) failed; proc_h=%p; requested_base=NULL; zero_bits=0; requested_size=%llu; allocation_type=0x%lX; protect=PAGE_READWRITE(0x4); output_base=%p; output_size=%llu; image_base=0x%llX; DllMain=0x%llX.", proc_h, static_cast<ULONGLONG>(stub_size), static_cast<ULONG>(MEM_RESERVE | MEM_COMMIT), stub_va, static_cast<ULONGLONG>(stub_sz), remote_base, dll_main_va);
 
     bool ok = false;
     {
         SIZE_T stub_copied = 0;
-        st = MmCopyVirtualMemory(PsGetCurrentProcess(), stub, target, stub_va, sizeof(stub),
+        st = MmCopyVirtualMemory(PsGetCurrentProcess(), stub, target, stub_va, stub_size,
             KernelMode, &stub_copied);
-        if (NT_SUCCESS(st) && stub_copied == sizeof(stub))
+        if (NT_SUCCESS(st) && stub_copied == stub_size)
         {
             ok = true;
         }
@@ -2003,7 +2193,7 @@ inline NTSTATUS MkmCallDllMain(
             if (NT_SUCCESS(st)) st = STATUS_PARTIAL_COPY;
             st = MkmFail(st, failcode, MKM_FAIL_DLL_MAIN_STUB_WRITE, failmessage,
                 "MmCopyVirtualMemory failed for DllMain stub; target=%p; proc_h=%p; stub_base=%p; bytes=%llu; image_base=0x%llX; DllMain=0x%llX.",
-                target, proc_h, stub_va, static_cast<ULONGLONG>(sizeof(stub)), remote_base, dll_main_va);
+                target, proc_h, stub_va, static_cast<ULONGLONG>(stub_size), remote_base, dll_main_va);
         }
     }
 
@@ -2014,7 +2204,7 @@ inline NTSTATUS MkmCallDllMain(
 
     // Protect/flush must succeed before any target thread can execute the stub.
     ULONG old_protection = 0;
-    SIZE_T protect_size = sizeof(stub);
+    SIZE_T protect_size = stub_size;
     PVOID protect_base = stub_va;
     MKM_PRE_PROTECT_SNAPSHOT snapshot;
     MkmCapturePreProtect(proc_h, reinterpret_cast<ULONGLONG>(stub_va), protect_size, &snapshot);
@@ -2022,14 +2212,14 @@ inline NTSTATUS MkmCallDllMain(
         PAGE_EXECUTE_READ, &old_protection);
     if (!NT_SUCCESS(st)) {
         MkmFailProtection(st, failcode, MKM_FAIL_DLL_MAIN_STUB_PROTECT, failmessage,
-            "DllMain stub", proc_h, reinterpret_cast<ULONGLONG>(stub_va), sizeof(stub),
+            "DllMain stub", proc_h, reinterpret_cast<ULONGLONG>(stub_va), stub_size,
             PAGE_EXECUTE_READ, protect_base, protect_size, old_protection, snapshot);
         SIZE_T z = 0; ZwFreeVirtualMemory(proc_h, &stub_va, &z, MEM_RELEASE);
         return st;
     }
-    st = g_MkmFlushCache(proc_h, stub_va, sizeof(stub));
+    st = g_MkmFlushCache(proc_h, stub_va, stub_size);
     if (!NT_SUCCESS(st)) {
-        MkmSetFailcode(failcode, MKM_FAIL_DLL_MAIN_STUB_FLUSH, failmessage, "ZwFlushInstructionCache(DllMain stub) failed; proc_h=%p; stub_base=%p; bytes=%llu; returned=%s(0x%08lX); thread not started.", proc_h, stub_va, static_cast<ULONGLONG>(sizeof(stub)), MkmStatusName(st), static_cast<ULONG>(st));
+        MkmSetFailcode(failcode, MKM_FAIL_DLL_MAIN_STUB_FLUSH, failmessage, "ZwFlushInstructionCache(DllMain stub) failed; proc_h=%p; stub_base=%p; bytes=%llu; returned=%s(0x%08lX); thread not started.", proc_h, stub_va, static_cast<ULONGLONG>(stub_size), MkmStatusName(st), static_cast<ULONG>(st));
         SIZE_T z = 0; ZwFreeVirtualMemory(proc_h, &stub_va, &z, MEM_RELEASE);
         return st;
     }
@@ -2228,6 +2418,15 @@ inline NTSTATUS MkmMapDll(
         st = MkmRelocate(local_img, img_sz, preferred, remote_base, failcode, failmessage);
         if (!NT_SUCCESS(st)) break;
 
+        // P3-5: TLS 콜백 수집 (재배치된 local_img 기준 — DllMain 전에 호출된다)
+        MKM_TLS_CALLBACKS tls = {};
+        st = MkmCollectTlsCallbacks(local_img, img_sz, remote_base, &tls, failcode, failmessage);
+        if (!NT_SUCCESS(st)) break;
+
+        // P3-5: stack spoof 정보 (BaseThreadInitThunk 반환 주소, 예외 디렉터리, RtlAddFunctionTable)
+        MKM_SPOOF_INFO spoof = {};
+        MkmPrepareSpoofInfo(target, local_img, img_sz, remote_base, &spoof);
+
         // ⑧  local image → 원격 프로세스 VA 복사
         st = MkmWriteRemote(target, remote_base, local_img, img_sz, failcode, failmessage);
         if (!NT_SUCCESS(st)) break;
@@ -2265,6 +2464,48 @@ inline NTSTATUS MkmMapDll(
                         target_pid, MkmStatusName(en), static_cast<ULONG>(en), thread_count);
                     break;
                 }
+                // P3-5: TLS callbacks first (loader order), then DllMain. Wait for
+                // each APC to be delivered (g_ApcUserCompleted) before queueing the
+                // next so the order is deterministic (observed: back-to-back user
+                // APCs can otherwise be delivered in reverse order).
+                for (ULONG ti = 0; ti < tls.Count; ++ti) {
+                    const LONG64 before = InterlockedCompareExchange64(&g_ApcUserCompleted, 0, 0);
+                    const NTSTATUS tls_st = RegisterUserApc(
+                        reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(target_pid)),
+                        target_tid,
+                        reinterpret_cast<PVOID>(tls.Callbacks[ti]),
+                        reinterpret_cast<PVOID>(remote_base),
+                        reinterpret_cast<PVOID>(static_cast<ULONG_PTR>(1)),
+                        nullptr);
+                    if (!NT_SUCCESS(tls_st)) {
+                        st = MkmFail(tls_st, failcode, MKM_FAIL_DLL_MAIN_ROUTINE, failmessage,
+                            "P3-5 APC TLS callback: RegisterUserApc failed; pid=0x%llX; tid=%p; index=%lu; callback=0x%llX; status=%s(0x%08lX).",
+                            target_pid, target_tid, ti, tls.Callbacks[ti], MkmStatusName(tls_st), static_cast<ULONG>(tls_st));
+                        break;
+                    }
+                    LARGE_INTEGER wait_start;
+                    KeQuerySystemTime(&wait_start);
+                    bool delivered = false;
+                    for (;;) {
+                        if (InterlockedCompareExchange64(&g_ApcUserCompleted, 0, 0) > before) { delivered = true; break; }
+                        LARGE_INTEGER now;
+                        KeQuerySystemTime(&now);
+                        if ((now.QuadPart - wait_start.QuadPart) / 10000 >= 500) break;
+                        LARGE_INTEGER delay;
+                        delay.QuadPart = -10000; // 1 ms
+                        KeDelayExecutionThread(KernelMode, FALSE, &delay);
+                    }
+                    if (delivered) {
+                        // The kernel routine has run (counter incremented) but the
+                        // user-mode NormalRoutine runs on return to user mode. Let it
+                        // execute before queueing the next APC, otherwise a newly
+                        // queued user APC can be dispatched ahead of it.
+                        LARGE_INTEGER settle;
+                        settle.QuadPart = -20000; // 20 ms
+                        KeDelayExecutionThread(KernelMode, FALSE, &settle);
+                    }
+                }
+                if (!NT_SUCCESS(st)) break;
                 const NTSTATUS apc_st = RegisterUserApc(
                     reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(target_pid)),
                     target_tid,
@@ -2279,7 +2520,7 @@ inline NTSTATUS MkmMapDll(
                     break;
                 }
             } else {
-                st = MkmCallDllMain(owner, target, proc_h, remote_base, entry_va, &retain_remote, failcode, failmessage);
+                st = MkmCallDllMain(owner, target, proc_h, remote_base, entry_va, &tls, &spoof, &retain_remote, failcode, failmessage);
                 if (st != STATUS_SUCCESS) break;
             }
         }
