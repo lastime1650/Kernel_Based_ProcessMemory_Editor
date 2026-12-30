@@ -16,7 +16,7 @@
 
 ![Kernel Studio architecture: local workspace, shared IOCTL contracts, kernel diagnostics](docs/images/project-overview.svg)
 
-[빠른 시작](#quick-start) · [네비게이션별 기능](#features) · [구조](#architecture) · [개발 문서](#documentation)
+[빠른 시작](#quick-start) · [네비게이션별 기능](#features) · [구조](#architecture) · [트레이 로드](#tray-load) · [개발 문서](#documentation)
 
 </div>
 
@@ -309,6 +309,60 @@ python native/manual_map/run_selftest.py
 - **26H1(28000)**: ARM 전용 — x64 드라이버·KDU 비대상. 0x826도 28000 미등재로 `STATUS_NOT_SUPPORTED` 반환.
 - **26H2 클린 설치**: HVCI 기본 활성화 → KDU `-map` 전 HVCI off 필요(이 PC는 off 상태로 운용 중).
 - **확장 예정**: ① 커널 리비전 가드 추가(미지 빌드에서 RVA 기능을 `STATUS_NOT_SUPPORTED`로 차단) ② 25H2 RTM 커널(26100.6584)용 RVA 재추출 또는 패턴 기반 심볼 해석으로 교체.
+<a id="tray-load"></a>
+
+## 🧰 트레이 프로그램에서 드라이버 로드·해제 (2026-12-31)
+
+워크스페이스의 별도 도구 `tools\driver_tray\DriverTray.exe`(C# 5 · .NET Framework 4.x, 이 저장소 밖)가 시스템 트레이에서 드라이버를 로드·해제하고 상태를 관제합니다. 드라이버와의 계약(시드 파생 이름 · `0x901 AUTH` · `0x819` 상태 · `0x910 SELF_UNLOAD`)만 사용하며, 로드 자체는 KDU `-map`(BYOVD) 경로 그대로입니다.
+
+```mermaid
+flowchart TB
+    subgraph UM["사용자 모드 — DriverTray.exe (시스템 트레이)"]
+        A["로드 요청<br/>우클릭 메뉴 · 관제 창 버튼 · AutoLoad"]
+        B{"이미 로드?<br/>CreateFileW \\.\VrkFctCfY6SU (예)"}
+        C{"vgk (Riot Vanguard)<br/>RUNNING?"}
+        D["sc stop vgk<br/>차단 해제"]
+        E["KDU.exe -prv 21 -scv 4<br/>-map build\\SampleKernel1.sys"]
+        F["디바이스 오픈 → 0x901 AUTH<br/>트레이 PID · StartKey 세션 바인딩"]
+        G["0x819 상태 폴링<br/>버전 · IOCTL 누적 · 미니덤프 감시"]
+        H["해제 요청 → 0x910 SELF_UNLOAD"]
+    end
+
+    subgraph KM["커널 — KDU -map (BYOVD, 서명된 취약 드라이버 경유)"]
+        K1["provider 21 CEDRIVER73<br/>drv64.dll 리소스 추출 → NtLoadDriver"]
+        K2["victim PROCEXP152.sys<br/>디스패치에 V4 로더 셸코드 패치"]
+        K3["IOCTL 0xBADDAB 트리거"]
+        K4["셸코드: NonPagedPool 매핑 + 리로케이션<br/>PsCreateSystemThread(AddressOfEntryPoint)"]
+        K5["DriverEntry → IoCreateDriver<br/>\\Device\\VrkFctCfY6SU · \\DosDevices\\VrkFctCfY6SU (예)"]
+        K6["CEDRIVER73 언로드 · 파일 삭제"]
+        K7["0x910: rundown → 심볼릭링크·디바이스 삭제<br/>→ IoDeleteDriver → 매핑 이미지 풀 해제"]
+    end
+
+    A --> B
+    B -->|"아니오"| C
+    C -->|"예"| D --> E
+    C -->|"아니오"| E
+    E --> K1 --> K2 --> K3 --> K4 --> K5 --> K6 --> F --> G
+    G -->|"해제"| H --> K7
+    classDef tray fill:#e0f2fe,stroke:#0284c7,color:#0c4a6e;
+    classDef kern fill:#d1fae5,stroke:#059669,color:#064e3b;
+    class A,B,C,D,E,F,G,H tray;
+    class K1,K2,K3,K4,K5,K6,K7 kern;
+```
+
+| 단계 | 실제 동작 | 확인 근거 (2026-12-31) |
+|:--|:--|:--|
+| 0. 이름 파생 | `HKLM\SOFTWARE\VeniceDriver\Seed`에서 디바이스 이름·IOCTL 코드를 `naming.hpp`와 같은 LCG로 파생 | seed `0x92A3B4C5D6E7F801` → `\\.\VrkFctCfY6SU` |
+| 1. 차단 해제 | Riot Vanguard `vgk`가 실행 중이면 취약 드라이버 `CEDRIVER73`의 `NtLoadDriver`가 `0xC0000365 STATUS_FAILED_DRIVER_ENTRY`로 거부됨 → `sc stop vgk` 후 진행 | vgk 실행 중 KDU 5회 실패 → 중지 후 즉시 성공 |
+| 2. 매핑 로드 | `KDU.exe -prv 21 -scv 4 -map build\SampleKernel1.sys` (KDU 성공 = exit 1) | `tools\kdu_map_attempt63.log`, `Shellcode result: NTSTATUS (0x0)` |
+| 3. 세션 인증 | 트레이가 디바이스를 열고 `0x901 AUTH`로 PID·StartKey를 바인딩. 다른 프로세스의 IOCTL은 `STATUS_ACCESS_DENIED` | 외부 스크립트의 `0x819` → `0xC0000022` |
+| 4. 관제 | `0x819` 상태(버전·IOCTL 누적·드라이버 시작 시각)와 부팅 시각·미니덤프 개수를 주기적으로 감시 | 관제 창 · `tools\driver_tray\driver_tray.log` |
+| 5. 해제 | `0x910 SELF_UNLOAD` → 디바이스·드라이버 오브젝트 삭제, 매핑 이미지 풀 해제(재부팅 불필요) | 해제 후 `\\.\VrkFctCfY6SU` 열기 실패 |
+| 6. 자동화 | HKCU Run `VeniceDriverTray` = `DriverTray.exe --minimized`, `AutoLoad=1`이면 시작 직후 1~5를 자동 수행 | 재부팅 00:32:31 → 00:33:13 로드 성공(사람 개입 0회) |
+
+> [!NOTE]
+> 트레이 프로그램은 이 저장소가 아니라 워크스페이스의 `tools\driver_tray\`에 있습니다(`DriverTray.cs` · `build.cmd` · `DriverTray.bat`). KDU(`tools\kdu\KDU.exe`, `drv64.dll`)와 빌드 산출물 `build\SampleKernel1.sys`를 상대 경로로 찾으므로, 저장소 폴더와 같은 상위 폴더에 두어야 합니다.
+
 <a id="documentation"></a>
 
 ## 📚 길을 잃지 않는 소스 지도

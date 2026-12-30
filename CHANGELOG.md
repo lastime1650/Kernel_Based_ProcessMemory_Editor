@@ -1,4 +1,10 @@
 # 변경 기록 / Changelog / 修改记录 / Registro de cambios
+## 2026-12-31 — HWBP WoW64 타깃 지원 · 트레이 프로그램 로드 경로 문서화
+
+- **0x80A/0x80B/0x80C HWBP WoW64(32비트) 타깃 지원** (`helper.hpp`): `PsGetProcessWow64Process(t.Target)`이면 `STATUS_NOT_SUPPORTED`로 거부하던 제한을 제거해 32비트 타깃에도 DR0–DR7 하드웨어 브레이크포인트를 설정·조회·제거할 수 있습니다. DR0–7은 32/64 모드 공용 하드웨어 상태이고 `PsGetContextThread`/`PsSetContextThread`가 WoW64 스레드에도 64비트 `CONTEXT`를 그대로 전달합니다. 요청 프로세스는 계속 네이티브 x64여야 합니다. WoW64 타깃에서는 DR7 `LEN=10`(8바이트)이 정의되지 않으므로 `HARDWARE_BREAKPOINT_LENGTH::Byte8`을 `STATUS_INVALID_PARAMETER`로 거부합니다.
+- **빌드**: `build\SampleKernel1.sys` 173,056 bytes, SHA256 `183818C61F6652C6B14F0331F81CF6E18E651052E1680C6C13B9137B27CB926C` (2026-12-30 15:43). 2026-12-31 00:33 KDU `-prv 21 -scv 4 -map` 로드 성공(`kdu_map_attempt63.log`) · `0x819` 응답 확인. WoW64 타깃 HWBP 실동작은 별도 검증 기록 없음.
+- **README**: `🧰 트레이 프로그램에서 드라이버 로드·해제` 절과 mermaid 다이어그램 추가 — 트레이(`DriverTray.exe`) → `vgk` 차단 해제 → KDU `-map`(provider 21 CEDRIVER73 → victim PROCEXP152 → V4 로더 셸코드 → `DriverEntry`) → `0x901 AUTH` → `0x819` 관제 → `0x910 SELF_UNLOAD` 해제 흐름과 실측 근거 표.
+
 ## 2026-12-29 — P3-3~P3-5: ETW-TI 블라인딩 · 오브젝트 콜백 블라인딩 · ManualV4 TLS/스택 스푸핑
 
 - **0x913 ETW_QUERY / 0x914 ETW_BLIND** (`etw.hpp`): `EtwThreatIntProvRegHandle`(nt RVA 0xEFFD78) → `_ETW_REG_ENTRY.GuidEntry`(+0x20) → `_ETW_GUID_ENTRY.ProviderEnableInfo`(+0x60)의 `IsEnabled`(ushort)/`Level`(uchar), `EnableMask`(+0x64)/`GroupEnableMask`(+0x66), `GroupEntry`(+0x28).IsEnabled를 0으로 만들고 원본을 저장해 복원합니다. TI GUID `{F4E1897C-BB5D-5668-F1D8-040F4D8DD344}` 일치 검증, `GuidEntry+0x298` 푸시락(ExAcquirePushLockExclusiveEx) 하에 기록. 오프셋은 ntkrnlmp.pdb 10.0.26100.10248 TPI에서 추출.
