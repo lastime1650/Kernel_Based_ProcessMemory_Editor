@@ -1515,7 +1515,11 @@ namespace helper
                 if (!NT_SUCCESS(status)) return status;
                 if (t.Target == t.Request || t.Target == IoThreadToProcess(PsGetCurrentThread()) ||
                     t.Target == PsInitialSystemProcess) return STATUS_INVALID_DEVICE_STATE;
-                if (PsGetProcessWow64Process(t.Target) || PsGetProcessWow64Process(t.Request))
+                // 2026-12-30: WoW64(32비트) 타깃도 지원한다. DR0-7은 32/64 모드 공용
+                // 하드웨어 상태이고 x64 CONTEXT의 Dr0-7 필드로 읽고 쓸 수 있다
+                // (PsGetContextThread/PsSetContextThread는 WoW64 스레드에도 64비트
+                // CONTEXT를 그대로 전달한다). 요청 프로세스는 네이티브 x64여야 한다.
+                if (PsGetProcessWow64Process(t.Request))
                     return STATUS_NOT_SUPPORTED;
                 status = QueryProcessThreadList(t.Target, &t.Items, &t.Count);
                 if (!NT_SUCCESS(status)) return status;
@@ -1849,6 +1853,15 @@ namespace helper
                 {
                     status = PrepareTransaction(t, request_process_handle, target_process_handle);
                     if (!NT_SUCCESS(status)) break;
+                    // 2026-12-30: WoW64(32비트) 타깃에서는 DR7 LEN=10(8바이트)이
+                    // 32비트 모드에서 정의되지 않음(CPU별로 4바이트로 해석될 수 있음).
+                    // 8바이트 길이는 네이티브 x64 타깃에서만 허용한다.
+                    if (PsGetProcessWow64Process(t.Target) &&
+                        length == HARDWARE_BREAKPOINT_LENGTH::Byte8)
+                    {
+                        status = STATUS_INVALID_PARAMETER;
+                        break;
+                    }
                     status = PrepareResults(t, sizeof(HARDWARE_BREAKPOINT_THREAD_INFORMATION), &results);
                     if (!NT_SUCCESS(status)) break;
                     for (ULONG i = 0; i < t.Count; ++i) t.Items[i].Selected = TRUE;
