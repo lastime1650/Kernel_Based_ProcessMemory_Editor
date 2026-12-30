@@ -318,24 +318,24 @@ python native/manual_map/run_selftest.py
 ```mermaid
 flowchart TB
     subgraph UM["사용자 모드 — DriverTray.exe (시스템 트레이)"]
-        A["로드 요청<br/>우클릭 메뉴 · 관제 창 버튼 · AutoLoad"]
-        B{"이미 로드?<br/>CreateFileW \\.\VrkFctCfY6SU (예)"}
-        C{"vgk (Riot Vanguard)<br/>RUNNING?"}
-        D["sc stop vgk<br/>차단 해제"]
-        E["KDU.exe -prv 21 -scv 4<br/>-map build\\SampleKernel1.sys"]
-        F["디바이스 오픈 → 0x901 AUTH<br/>트레이 PID · StartKey 세션 바인딩"]
-        G["0x819 상태 폴링<br/>버전 · IOCTL 누적 · 미니덤프 감시"]
-        H["해제 요청 → 0x910 SELF_UNLOAD"]
+        A["로드 요청<br/>메뉴 · 관제 창 · AutoLoad"]
+        B{"이미 로드?<br/>\\.\VrkFctCfY6SU"}
+        C{"vgk RUNNING?"}
+        D["sc stop vgk"]
+        E["KDU -map<br/>SampleKernel1.sys"]
+        F["0x901 AUTH<br/>세션 바인딩"]
+        G["0x819 상태 폴링"]
+        H["0x910 SELF_UNLOAD"]
     end
 
-    subgraph KM["커널 — KDU -map (BYOVD, 서명된 취약 드라이버 경유)"]
-        K1["provider 21 CEDRIVER73<br/>drv64.dll 리소스 추출 → NtLoadDriver"]
-        K2["victim PROCEXP152.sys<br/>디스패치에 V4 로더 셸코드 패치"]
-        K3["IOCTL 0xBADDAB 트리거"]
-        K4["셸코드: NonPagedPool 매핑 + 리로케이션<br/>PsCreateSystemThread(AddressOfEntryPoint)"]
-        K5["DriverEntry → IoCreateDriver<br/>\\Device\\VrkFctCfY6SU · \\DosDevices\\VrkFctCfY6SU (예)"]
-        K6["CEDRIVER73 언로드 · 파일 삭제"]
-        K7["0x910: rundown → 심볼릭링크·디바이스 삭제<br/>→ IoDeleteDriver → 매핑 이미지 풀 해제"]
+    subgraph KM["커널 — KDU -map (BYOVD)"]
+        K1["provider 21<br/>CEDRIVER73 로드"]
+        K2["victim PROCEXP152<br/>V4 로더 패치"]
+        K3["IOCTL 0xBADDAB"]
+        K4["NonPagedPool 매핑<br/>+ 리로케이션"]
+        K5["DriverEntry<br/>IoCreateDriver"]
+        K6["CEDRIVER73 언로드"]
+        K7["오브젝트 삭제<br/>이미지 풀 해제"]
     end
 
     A --> B
